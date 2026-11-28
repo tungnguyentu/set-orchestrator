@@ -13,6 +13,9 @@
 #   what was removed or hidden before) and prints the hits; Claude Code adds them to the context next
 #   to the prompt. Lines the user quoted ("> ...") are left out when their own words are 3 or more.
 #   Skipped for a prompt that starts with "/" or "<" or has fewer than 3 words.
+#   It also appends the prompt (not one that starts with "/" or "<") to
+#   <state dir>/user-said/<state file name>l, one JSON line {at, text}; the last 200 are kept. The
+#   resume hook prints the last ones back after a compaction, word for word.
 # Stop: when the last message asks the user a question (a sentence that ends in "?", outside code),
 #   searches the text of the question's paragraph and blocks the stop once with {"decision":"block","reason":...}: the
 #   reason is one line that names <state dir>/ask-hook/<state file name>.txt (Claude Code shows the reason to the
@@ -80,9 +83,32 @@ def ran_worklog(transcript):
     return False
 
 
+def said(prompt):
+    """Append the user's own words to <state dir>/user-said/<state file name>.jsonl (the last 200 are kept).
+    A compaction summary rewrites them; orchestrator-resume-hook.sh prints the last ones back verbatim."""
+    try:
+        import time
+        folder = os.path.join(os.path.dirname(state), "user-said")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, os.path.basename(state) + "l")
+        rows = []
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as f:
+                rows = [l for l in f.read().splitlines() if l.strip()]
+        rows.append(json.dumps({"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "text": prompt[:4000]}, ensure_ascii=False))
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(rows[-200:]) + "\n")
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
 event = d.get("hook_event_name")
 if event == "UserPromptSubmit":
     prompt = str(d.get("prompt") or "").strip()
+    if prompt and prompt[:1] not in ("/", "<"):
+        said(prompt)
     own = "\n".join(l for l in prompt.splitlines() if not l.lstrip().startswith(">")).strip()
     if len(set(words(own))) >= 3:
         prompt = own  # the user's own words, without the lines they quoted

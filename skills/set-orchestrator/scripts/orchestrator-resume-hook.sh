@@ -12,7 +12,8 @@
 # dispatches still awaiting settlement (status dispatched or active: task id, worker, tier).
 # Then the closing rules a compaction summary tends to lose, the exact worklog.py search command
 # (absolute path, so it survives without the skill text) and the last Tasks of the pane with their
-# results (worklog.py recent), so the session still knows what it already did.
+# results (worklog.py recent), so the session still knows what it already did. Before those, the
+# user's last 10 messages word for word (<state dir>/user-said/, written by orchestrator-ask-hook.sh).
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ME="${ORCA_TERMINAL_HANDLE:-${ORCA_AGENT_SESSION_ID:+orca_session_id:$ORCA_AGENT_SESSION_ID}}"
 [ -n "$ME" ] || exit 0
@@ -74,6 +75,19 @@ try:
     lines.append("Decisions: when the user removes, hides or settles a feature, screen, column or text, add one dated "
                  "line with their words to this project's memory (MEMORY.md and its files) in the same turn, even "
                  "though a commit holds the change. That file is in your context in every session; your history is not.")
+    try:  # the user's own words, saved by orchestrator-ask-hook.sh; a compaction summary only paraphrases them
+        import os
+        with open(os.path.join(os.path.dirname(path), "user-said", os.path.basename(path) + "l"), encoding="utf-8") as f:
+            rows = [json.loads(l) for l in f.read().splitlines() if l.strip()][-10:]
+        rows = [r for r in rows if isinstance(r, dict) and str(r.get("text") or "").strip()]
+        if rows:
+            lines.append(f"The user's last {len(rows)} message(s) to you, word for word, oldest first (the summary above "
+                         "only paraphrases them; when the two differ, these win):")
+            for r in rows:
+                text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(r["text"])).strip()
+                lines.append(f"- [{str(r.get('at') or '')[:16]}] {text[:400]}{' ...' if len(text) > 400 else ''}")
+    except Exception:
+        pass
     print("\n".join(lines))
 except Exception:
     pass

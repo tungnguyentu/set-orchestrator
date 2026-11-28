@@ -1,3 +1,4 @@
+import json
 """Tests for the tier guard and frontier acceptance in dispatch.sh, the model-to-tier table in
 orch_state.py, and the orchestrator resume hook. Orca is replaced by the fake CLI of the gate tests.
 
@@ -229,6 +230,38 @@ class TestResumeHook(unittest.TestCase):
         self.assertNotIn("do-not-print", out)
         self.assertIn("- t1 on", out)
         self.assertNotIn("- t2 on", out)  # settled
+
+    def test_user_words_are_saved_and_printed_back(self):
+        path = self.state()
+        ask = os.path.join(os.path.dirname(HOOK), "orchestrator-ask-hook.sh")
+        for text in ("bỏ màn hình import export đi", "/set-orchestrator status", "1", "x" * 900):
+            r = sh(["bash", ask], self.tmp, self.hook_env,
+                   inp=json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": text}))
+            self.assertEqual(r.returncode, 0, r.stderr)
+        log = os.path.join(self.cfg, "orchestrator", "user-said", "term_self.jsonl")
+        rows = [json.loads(l) for l in open(log, encoding="utf-8").read().splitlines()]
+        self.assertEqual([r["text"] for r in rows], ["bỏ màn hình import export đi", "1", "x" * 900])  # no slash command
+        out = self.run_hook()
+        self.assertIn("word for word", out)
+        self.assertIn("] bỏ màn hình import export đi", out)
+        self.assertIn("x" * 400 + " ...", out)
+        self.assertNotIn("x" * 401, out)
+        self.assertNotIn(path + "l", out)
+
+    def test_no_user_words_no_section(self):
+        self.state()
+        self.assertNotIn("word for word", self.run_hook())
+
+    def test_precompact_hook_only_for_an_open_run(self):
+        pre = os.path.join(os.path.dirname(HOOK), "orchestrator-precompact-hook.sh")
+        r = sh(["bash", pre], self.tmp, self.hook_env, inp='{"trigger":"auto"}')
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        self.state()
+        r = sh(["bash", pre], self.tmp, self.hook_env, inp='{"trigger":"auto"}')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for want in ("word for word", "decision the user made", "not settled"):
+            self.assertIn(want, r.stdout)
+        self.assertFalse(r.stdout.lstrip().startswith("{"))  # plain text: Claude Code takes it as summary instructions
 
     def test_reminder_lists_the_workers(self):
         self.state(roster=[{"handle": "term_w1", "title": "claude-1", "agent": "claude", "model": "sonnet",

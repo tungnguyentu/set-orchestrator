@@ -135,6 +135,33 @@ Use after an implement Task with more than ~3 Done-when items, a change touching
 3. Dispatch it when the implement Task settles, to a different idle terminal than the implement worker when one exists; prefer a worker of another agent type or another model than the implementer (Codex checks Claude's work, Claude checks Codex's), because a second model finds what the first one cannot see in its own work; same terminal only after `/clear` or equivalent.
 4. It completes through `orca-done.sh` like any Task. A finding = the implement Task failed verification: retry it once with "Previous attempt missed: <findings>".
 
+## Agents verify, the user does not
+
+When the user runs the application, sees an error and pastes it back, the user is the verifier and every Task waits for them; nothing can run in parallel. The fix is a verification skill: a project-local skill (`<repo>/.claude/skills/verify-<app>/`, also looked for under `.cursor`, `.agents` and `.codex`) that tells an agent how to start the real application, reach each feature the way a user does, and capture proof. Its feature map (`features/`) says where each feature is, which keys or selectors reach it, and what a correct result looks like, so an agent does not guess where a feature lives.
+
+- `install-worker-contract.sh` finds the skill and names it in the pane's worker contract. Workers then drive the application before `worker_done` and put the proof in their report.
+- When the project has none, creating it is the first Task of the Run. Do not ask the user; they decided that a project without one gets one. Say in one line at `on` that you dispatch it, then dispatch it before the first Task that changes something a user can see. Tier `heavy`, Ownership the `verify-<app>` skill directory, Done-when: the skill starts the real application, reaches at least 3 features the way a user does, and its report holds the proof of one full run. With pstack the worker runs `/pstack:create-verification-skill`; without pstack the spec asks for the same content (how to start the application, how to reach each feature, what proof to capture, a feature map in `features/`). The worker starts the application on its usual development port and must not touch real data or a production target. After it is settled, run `install-worker-contract.sh` again for the pane so every worker gets the skill. When features moved or the map is wrong, dispatch `/pstack:maintain-verification-skill` the same way. Other Tasks that do not need the application may run in parallel.
+- Never hand the user a check that an agent can run. When a worker's report says "please test" or "I could not run it", do not forward that: dispatch a `verify-<title>` Task to another worker with the verification skill, and report to the user only what that Task proved or could not prove.
+- A passed verification proves the behavior, not the quality of the code. Keep the checklist gate, `scope-check.py` and the review Task for risky work.
+- Trust before scale. Do not ask the user to open more workers while settled Tasks of the current ones still come back with rework. More workers multiply unverified output and token cost; add them when the last Tasks passed their gate and their verification on the first attempt.
+
+## Show proof, not diffs
+
+The user should not have to read every line a worker wrote. Give them what a reviewer needs to trust the change: in the final report, per Task that a user can see, name the proof the verification produced (the path of the screenshot, recording or output, and one line on what it shows) next to the commit. Offer the diff only when they ask, with one exception:
+
+- `scope-check.py` prints a `human review:` block when a Task changed a migration, an SQL file, a deploy, infrastructure or CI file, or an `.env` file. Show those files to the user with what they change and wait for their yes before anything is migrated, deployed or run against real data. A passed gate does not replace that look.
+
+## When a mistake comes back
+
+A correction written into the next brief is forgotten by the next worker. When the same mistake appears a second time (a second failed gate for the same reason, the same rework request, the same wrong assumption in two reports), stop repeating it in briefs and dispatch one Task that makes the mistake impossible or caught by a machine. Take the first layer that can hold it:
+
+1. Code: change the structure so the wrong thing cannot be written (one function that owns the rule, a narrower type, a removed duplicate path).
+2. Static check: a lint rule, a type, a test, or a CI check whose error message names the fix. A check costs no tokens on later Tasks.
+3. Prose: one line in the project's `AGENTS.md` or `CLAUDE.md`, or in the verification skill's feature map. Use it only when layers 1 and 2 cannot hold the rule.
+4. Human review: the last layer, for what the first three still miss.
+
+With pstack the worker runs `/pstack:correct` for this Task. Name the two occurrences (Task ids) in the spec, and prove the new check fails on the old mistake. Search `worklog.py` for the mistake first: a third occurrence means the earlier fix sat in too low a layer.
+
 ## Own subagent or a worker
 
 A worker in another terminal costs a brief, a checklist, a wait and a settlement. Use it for every change to the product. For read-only side work, start your own subagent when the session has a subagent tool (the Agent tool in Claude Code); otherwise do the work yourself or dispatch it.

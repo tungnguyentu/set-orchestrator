@@ -400,6 +400,29 @@ class TestScopeCheck(GuardBase):
         self.assertIn("- src/other.py", text)
         self.assertNotIn("notes.txt", text)
 
+    def test_files_a_person_must_look_at_are_listed(self):
+        task = self.start()
+        for rel in ("migrations/0007_add.py", "db/fix.sql", "Dockerfile", ".github/workflows/ci.yml", "src/app.py"):
+            path = os.path.join(self.repo, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            wr(path, "changed\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "schema and deploy")
+        out = json.loads(self.scope("--task", task, "--json").stdout)
+        self.assertEqual([c["path"] for c in out["critical"]],
+                         [".github/workflows/ci.yml", "Dockerfile", "db/fix.sql", "migrations/0007_add.py"])
+        text = self.scope("--task", task).stdout
+        self.assertIn("human review: 4 file(s)", text)
+        self.assertIn("wait for their yes", text)
+
+    def test_no_human_review_block_for_ordinary_files(self):
+        task = self.start()
+        wr(os.path.join(self.repo, "src", "app.py"), "a = 5\n")
+        self.git("commit", "-qam", "ordinary")
+        r = self.scope("--task", task)
+        self.assertNotIn("human review", r.stdout)
+        self.assertEqual(json.loads(self.scope("--task", task, "--json").stdout)["critical"], [])
+
     def test_clean_task_and_no_commit(self):
         task = self.start()
         self.assertIn("scope: 0 file(s) outside Ownership in 0 commit(s)", self.scope("--task", task).stdout)
@@ -425,6 +448,22 @@ class TestScopeCheck(GuardBase):
     def test_bad_input(self):
         self.assertEqual(self.scope().returncode, 2)
         self.assertEqual(self.scope("--task", "nope").returncode, 2)
+
+    def test_contract_names_the_project_verification_skill(self):
+        cmd = ["bash", os.path.join(SCRIPTS, "install-worker-contract.sh"), "--pane", self.repo,
+               "--skill", os.path.dirname(SCRIPTS), "--family", "none", "--orca", self.orca]
+        contract = os.path.join(self.repo, ".orca", "worker-contract.md")
+        self.assertEqual(sh(cmd, self.repo, self.env).returncode, 0)
+        self.assertNotIn("verification skill", rd(contract))
+        skill = os.path.join(self.repo, ".claude", "skills", "verify-shop")
+        os.makedirs(os.path.join(self.repo, ".claude", "skills", "verify-empty"))  # no SKILL.md: not a skill
+        os.makedirs(skill)
+        wr(os.path.join(skill, "SKILL.md"), "---\nname: verify-shop\ndescription: drive the shop\n---\n")
+        self.assertEqual(sh(cmd, self.repo, self.env).returncode, 0)
+        text = rd(contract)
+        self.assertIn(skill, text)
+        self.assertNotIn("verify-empty", text)
+        self.assertIn("Do not ask the user to test for you", text)
 
     def test_contract_points_at_the_project_memory_when_it_exists(self):
         root = os.path.dirname(self.git("rev-parse", "--path-format=absolute", "--git-common-dir"))

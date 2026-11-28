@@ -95,6 +95,14 @@ Add `@<model>` and optionally `/<effort>` to pick what each worker runs on:
 
 Without `@<model>` the agent starts on its own default.
 
+### Agents verify, the user does not
+
+If you run the application yourself and paste each error back, you are the verifier and the workers wait for you. A project-local verification skill (`.claude/skills/verify-<app>/`, with a feature map in `features/`) tells an agent how to start the real application, reach a feature the way a user does, and capture proof. `install-worker-contract.sh` finds that skill and names it in the worker contract, so workers test their own change before `worker_done`. When the project has none, the orchestrator creates it as the first Task of the Run, without asking (with pstack: `/pstack:create-verification-skill`). The orchestrator does not forward "please test" to you: it sends a `verify-<title>` Task to another worker. It also does not ask for more workers while the current ones still need rework. Detail: `references/coordinator-loop.md`, section "Agents verify, the user does not".
+
+### Proof instead of diffs, and mistakes that come back
+
+The final report names the proof each visible Task produced (screenshot, recording or output), so you review the result and not every line. `scope-check.py` adds a `human review:` block for the files where a person stays in the loop: migrations, SQL, deploy, infrastructure, CI and `.env` files. When the same worker mistake appears a second time, the orchestrator stops repeating the correction in briefs and dispatches a Task that encodes it in the highest layer that can hold it: the code structure first, then a lint rule, a type, a test or a CI check, then one line in `AGENTS.md`, and human review last. Detail: `references/coordinator-loop.md`, sections "Show proof, not diffs" and "When a mistake comes back".
+
 ### Own subagent or a worker
 
 Every change to the product goes to a worker in another terminal, through the checklist gate. Read-only side work (a search across many files, a long log, a review of a settled diff, a comparison of two options) can go to the orchestrator's own subagent instead: it is faster and needs no brief, no checklist and no settlement. A subagent never edits files and never closes a task. The cases and the rules are in `references/coordinator-loop.md`, section "Own subagent or a worker".
@@ -128,6 +136,8 @@ A [Pi](https://pi.dev/) session in an Orca terminal can be the orchestrator too.
 ### Optional hook: search before the orchestrator asks you
 
 A rule that says "search the work log before you ask the user" is forgotten between compactions. `skills/set-orchestrator/scripts/orchestrator-ask-hook.sh` runs the search itself. It is one script for two Claude Code hook events, and it acts only in the orchestrator session while the Run's state file exists. In a worker or any other session it prints nothing.
+
+The same hooks keep the user's own words. A compaction summary paraphrases what the user said, and a paraphrase can drop a "do not". On every `UserPromptSubmit` the ask hook appends the prompt to `<state dir>/user-said/<state file name>l` (the last 200 are kept; prompts that start with `/` or `<` are left out). After a compaction or a resume, the `SessionStart` hook prints the last 10 back word for word, each cut at 400 characters. `skills/set-orchestrator/scripts/orchestrator-precompact-hook.sh` is a `PreCompact` hook: Claude Code takes the text it prints as instructions for the summary, and the text asks the summary to keep the user's decisions in their own words, the open questions, the answers already given and the Tasks that are not settled. An answer given through a question dialog is not a prompt and is not saved.
 
 - `UserPromptSubmit`: searches the pane's Tasks and commits with the words of your prompt and adds the hits to the context, including the Tasks and commits that removed or hid something. Prompts of fewer than 3 words and slash commands are skipped.
 - `Stop`: when the orchestrator's message asks you a question, the hook searches with the text of that question and blocks the stop once. The message you see in the tab is one line that names a file; the hits and the steps are in that file, which the orchestrator reads: withdraw the question when an entry answers it, confirm that the feature still exists where a user can reach it, else ask again and say what it checked. A question costs at most one more turn. A question asked after the orchestrator ran `worklog.py` in the same turn is not blocked.
@@ -182,6 +192,7 @@ From then on, every implementation request goes through the dispatch loop: write
 | `skills/set-orchestrator/scripts/orchestrator-ask-hook.sh` | Optional `UserPromptSubmit` and `Stop` hook for the orchestrator session: runs `worklog.py search` on the user's prompt, and once before a question reaches the user. |
 | `skills/set-orchestrator/scripts/scope-check.py` | Read-only: lists the files a Task committed outside its Ownership. Run after `settle.sh`; it reports and never fails a Task. |
 | `skills/set-orchestrator/scripts/fresh-worker.sh` | Gives an idle Claude worker a fresh context: handoff file first, then `/clear`, optionally a new model and effort; records `context_resets`. Not part of the frozen gate set. |
+| `skills/set-orchestrator/scripts/orchestrator-precompact-hook.sh` | Optional `PreCompact` hook for the orchestrator session: tells the compaction summary to keep the user's decisions, the open questions and the open Tasks. |
 | `skills/set-orchestrator/scripts/orchestrator-resume-hook.sh`, `references/orchestrator-hook.example.json` | Optional `SessionStart` hook that restores the orchestrator role after `/compact` or a resume: role, workers, open dispatches, the closing rules, the work-log search command, the rule to save the user's product decisions in the project's memory, and the last 6 Tasks with their results. |
 | `skills/set-orchestrator/scripts/settle.sh` | Verifies a finished Task against the specHash stored in the state file and records the result. Run the frozen copy under `<state dir>/gate/<hash>/` that `dispatch.sh` prints, so a worker cannot edit the gate it is checked by. |
 

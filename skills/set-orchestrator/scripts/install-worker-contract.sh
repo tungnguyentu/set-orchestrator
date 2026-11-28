@@ -50,6 +50,7 @@ template, table, dest, skill, family, orca, force = sys.argv[1:8]
 force = force == "1"
 TAIL = ("In a Pi terminal a skill is called as `/skill:<name>` without any plugin prefix, for example "
         "`/skill:ak-cook` or `/skill:poteto-mode`. "
+        "In a Codex terminal a skill is called with `$`, for example `$pstack:poteto-mode`. "
         "If a named skill is not installed in this terminal, say so in your worker_done summary and work without it.")
 
 rows = {}
@@ -90,6 +91,19 @@ memory = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser(
 if os.path.isfile(memory):
     context_block += (f" Decisions the user already made for this project are listed in `{memory}`; when you are not "
                       "a Claude Code session, read it once before you change a screen, a column, a text or a data rule.")
+# A project-local verification skill (made by pstack's create-verification-skill, or by hand) lets the
+# worker drive the real application itself, so the user is not the one who tests and pastes errors back.
+import glob
+verify = [d for r in dict.fromkeys((pane, root))  # the pane's own checkout first, then the main repository
+                for base in (".claude", ".cursor", ".agents", ".codex")
+                for d in glob.glob(os.path.join(r, base, "skills", "verify-*"))
+                if os.path.isfile(os.path.join(d, "SKILL.md"))]
+if verify:
+    context_block += (f" This project has a verification skill in `{verify[0]}`: read its SKILL.md and its feature map "
+                      "(`features/`). For a change a user can see or trigger, drive the real application with it before "
+                      "worker_done, the way a user would, and put the proof (what you did, what you saw, the path of the "
+                      "screenshot or output) in your report. Do not ask the user to test for you. When you had to find "
+                      "a feature that the map does not describe, add it to the map in the same commit.")
 skill_block = None  # taken from rendered template
 
 tpl = open(template, encoding="utf-8").read()

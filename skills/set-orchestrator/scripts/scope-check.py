@@ -21,7 +21,9 @@ Ownership of another Task that was open at some moment between this Task's start
 is counted as that Task's file and listed under `others`, not under `outside`.
 
 Output (text): one line `scope: N file(s) outside Ownership ...`, then the files with the commit that
-touched them. Exit 0 always when the check ran (also with files outside); 2 bad input or no data.
+touched them. Then, when the Task changed a migration, an SQL file, a deploy, infrastructure or CI file,
+or an .env file, a `human review:` block that lists them (JSON: `critical`): a person looks at those
+even when every check passed. Exit 0 always when the check ran (also with files outside); 2 bad input or no data.
 The state file resolves as in dispatch.sh.
 """
 import fnmatch, json, os, re, subprocess, sys
@@ -40,6 +42,13 @@ def covers(pats, path):
         if path == p or path.startswith(p + "/") or fnmatch.fnmatch(path, p):
             return True
     return False
+
+
+# Paths where a person stays in the loop even when every check passed: schema and data changes,
+# deploy and infrastructure, CI, secrets configuration.
+CRITICAL = re.compile(r"(^|/)(migrations?|alembic|deploy(ment)?s?|infra(structure)?|terraform|k8s|kubernetes|helm|"
+                      r"\.github/workflows|\.gitlab)(/|$)|(^|/)(Dockerfile[^/]*|docker-compose[^/]*|\.gitlab-ci\.yml|"
+                      r"nginx[^/]*\.conf|[^/]*\.(sql|tf)|\.env[^/]*)$", re.I)
 
 
 def git(pane, *args):
@@ -108,9 +117,11 @@ def main(argv):
         if settled and str(e.get("started") or "") > settled:
             continue  # started after this Task was settled
         other += [(t, p) for p in patterns(recs[t]["ownership"])]
-    outside, others, inside = {}, {}, 0
+    outside, others, inside, critical = {}, {}, 0, {}
     for sha, files in log:
         for f in files:
+            if CRITICAL.search(f) and (covers(own, f) or not any(covers([p], f) for _, p in other)):
+                critical.setdefault(f, sha)
             if covers(own, f):
                 inside += 1
             else:
@@ -118,7 +129,8 @@ def main(argv):
                 (others if owner else outside).setdefault(f, owner or sha)
     result = {"task": task, "base": base, "commits": len(log), "inside": inside,
               "outside": [{"path": p, "commit": c} for p, c in sorted(outside.items())],
-              "others": [{"path": p, "task": t} for p, t in sorted(others.items())]}
+              "others": [{"path": p, "task": t} for p, t in sorted(others.items())],
+              "critical": [{"path": p, "commit": c} for p, c in sorted(critical.items())]}
     if as_json:
         print(json.dumps(result, ensure_ascii=False))
         return 0
@@ -133,6 +145,12 @@ def main(argv):
         print("Judge each file: a test or note next to an owned file is normal, name it in your report; an "
               "unrelated file is scope creep, send a follow-up Task to revert or to justify it. Widen Ownership "
               "in the next spec when the file belonged to the change.")
+    if critical:
+        print(f"human review: {len(critical)} file(s) change the schema, the data, the deploy, the infrastructure or CI:")
+        for p, c in sorted(critical.items())[:20]:
+            print(f"- {p}  (commit {c})")
+        print("Show these files to the user with what they change, and wait for their yes before anything is "
+              "migrated, deployed or run against real data. A passed gate does not replace that look.")
     return 0
 
 
