@@ -50,7 +50,7 @@ Without `@model` the agent starts on its own default. That is fine for a first r
 3. Let the gate decide (`settle.sh`). A pass on the first attempt is the cheap path and the normal one.
 4. On a gate failure, the one retry goes up exactly one rung, in this order:
    - same model, higher effort, when a worker with that model and a higher effort is idle;
-   - otherwise the next tier's worker. When the next tier is `frontier`, ask the user first (section "Frontier needs the user's yes").
+   - otherwise the next tier's worker. `frontier` is a rung like the others and needs no question (section "Frontier without a question").
    Never retry on the same model and effort with the same spec: that buys the same failure twice. If no higher rung is open, tell the user what to open (for example `--open claude@opus/high`) and wait.
 5. A second failure stops the Task as before. Report it with both rungs tried.
 
@@ -99,3 +99,23 @@ A large context window is a limit, not a target. Keep briefs short, keep the `/c
 ## What to measure
 
 Per Task, in the state file and the final report: tier, worker model and effort, any `tier_override` reason, any frontier quote, attempts, gate result. Per run: Tasks passed on the first attempt, Tasks that needed the retry rung, Tasks stopped. When first-attempt passes on a tier drop, raise that tier's default for this repository and tell the user; when they stay near total, try one tier lower on the next similar Task.
+
+## Review the harness when a model changes
+
+Every rule in this skill exists because a model once failed without it. A newer model can make a rule dead weight: it still costs tokens and time on every Task and catches nothing. When a worker model in the roster changes to a new version, or when the user asks why a Run is slow or costly, check each part against what the state file and the work log recorded, and tell the user what you found.
+
+| Part | The assumption it holds | It still pays when |
+|------|-------------------------|--------------------|
+| `verify-<title>` Task | the implement worker overstates or leaves stubs | verify Tasks returned findings that the gate and your step 5 did not |
+| Evaluator role and Codex planner | a model judges its own work too kindly, and plans with its own assumptions | findings and corrections came from them that you did not have |
+| Retry one rung up | a failure on a tier is a limit of that model | retried Tasks passed on the higher rung |
+| 3 Tasks per context, then handoff and `/clear` | answers get worse as a context fills | Tasks dispatched with `--keep-context` needed more attempts than Tasks on a fresh context |
+| 3 to 8 Done-when items per Task | a worker loses items in a long Task | workers still miss items (gate failures that name a missed item) |
+| Tier below the strongest model | the cheaper model passes on the first attempt | first-attempt passes on that tier stay near total |
+
+Rules for a change:
+
+- Remove or relax one part at a time, for one kind of Task, and compare the next Tasks with the numbers before. A cut of several parts at once does not show which part held the result.
+- A part that the user decided (handoff before every `/clear`, the verification skill, the human review list) changes only with the user's yes. Show the numbers and ask.
+- The gate (`orca-done.sh`, the frozen `settle.sh`, `specHash`) is not a candidate: it costs seconds and no model call.
+- Look for what a new model makes possible as well as what it makes unnecessary, for example a longer Task chain on one worker in place of many small Tasks.

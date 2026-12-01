@@ -26,8 +26,10 @@
                                                  context_resets time (all when none), failed sends not counted
   orch_state.py context-reset STATE HANDLE [--handoff PATH]
                                                  record context_resets[HANDLE] = {at, handoff}
-  orch_state.py roster-set STATE HANDLE --model M [--effort E]
-                                                 write the worker's new model (and effort) into its roster[] entry
+  orch_state.py roster-set STATE HANDLE [--model M [--effort E]] [--role evaluator|worker]
+                                                 write the worker's new model (and effort) or its role into its
+                                                 roster[] entry; an evaluator takes verify-* Tasks only
+  orch_state.py role-workers STATE ROLE          print "title (model)" of each roster worker whose role is ROLE
   orch_state.py extract-id KIND < orca.json     print result.<KIND>.id (KIND = task | dispatch)
   orch_state.py parse-done-when SPEC_FILE        print the numbered Done-when items, one per line
   orch_state.py gate-snapshot STATE SCRIPTS_DIR [--accept-gate-change]
@@ -218,16 +220,21 @@ def context_reset(path, handle, handoff=None):
     locked_update(path, lambda state: state.setdefault("context_resets", {}).__setitem__(handle, rec))
 
 
-def roster_set(path, handle, model, effort=None):
-    """Write the model (and effort) a worker now runs on into its roster[] entry."""
+def roster_set(path, handle, model=None, effort=None, role=None):
+    """Write the model (and effort) a worker now runs on, or its role, into its roster[] entry."""
     found = []
 
     def mutate(state):
         r = roster_entry(state, handle)
         if r:
-            r["model"] = model
+            if model:
+                r["model"] = model
             if effort:
                 r["effort"] = effort
+            if role == "evaluator":
+                r["role"] = role
+            elif role == "worker":
+                r.pop("role", None)
             found.append(True)
     locked_update(path, mutate)
     return bool(found)
@@ -418,6 +425,11 @@ def main(argv):
             if model_tier(r.get("model")) == argv[3]:
                 print(f"{r.get('title') or r.get('handle')} ({r.get('model') or 'unknown'})")
         return 0
+    if cmd == "role-workers":
+        for r in load(argv[2]).get("roster") or []:
+            if (r.get("role") or "worker") == argv[3]:
+                print(f"{r.get('title') or r.get('handle')} ({r.get('model') or 'unknown'})")
+        return 0
     if cmd == "accept-frontier":
         i = argv.index("--quote") if "--quote" in argv else -1
         try:
@@ -461,15 +473,18 @@ def main(argv):
         context_reset(argv[2], argv[3], argv[i + 1] if 0 <= i < len(argv) - 1 else None)
         return 0
     if cmd == "roster-set":
-        opts = {"--model": "", "--effort": ""}
+        opts = {"--model": "", "--effort": "", "--role": ""}
         for k in opts:
             if k in argv[4:]:
                 i = argv.index(k, 4)
                 opts[k] = argv[i + 1] if i + 1 < len(argv) else ""
-        if not opts["--model"]:
-            print("roster-set: --model is required", file=sys.stderr)
+        if not opts["--model"] and not opts["--role"]:
+            print("roster-set: --model or --role is required", file=sys.stderr)
             return 2
-        if not roster_set(argv[2], argv[3], opts["--model"], opts["--effort"]):
+        if opts["--role"] not in ("", "evaluator", "worker"):
+            print(f"roster-set: --role must be evaluator or worker (got '{opts['--role']}')", file=sys.stderr)
+            return 2
+        if not roster_set(argv[2], argv[3], opts["--model"], opts["--effort"], opts["--role"]):
             print(f"roster-set: no roster entry for {argv[3]}", file=sys.stderr)
             return 3
         return 0

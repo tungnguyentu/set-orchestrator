@@ -121,6 +121,60 @@ class TestTierGuard(TierBase):
         self.assertIn("'unknown' (tier standard)", r.stderr)
 
 
+class TestRoleGuard(TierBase):
+    def set_role(self, handle, role):
+        r = sh([PY, ST, "roster-set", self.state, handle, "--role", role], SCRIPTS)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_no_evaluator_means_no_check(self):
+        self.assertEqual(self.to("term_w1", "--title", "verify-fix app").returncode, 0)
+        self.assertNotIn("role_override", self.entry())
+
+    def test_evaluator_refuses_an_implement_task(self):
+        self.set_role("term_w4", "evaluator")
+        self.assertEqual(rj(self.state)["roster"][3]["role"], "evaluator")
+        r = self.to("term_w4")
+        self.assertEqual(r.returncode, 9, r.stderr)
+        self.assertIn("is the evaluator", r.stderr)
+        self.created_nothing()
+
+    def test_evaluator_takes_a_verify_task(self):
+        self.set_role("term_w4", "evaluator")
+        r = self.to("term_w4", "--title", "Verify-fix app")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("role_override", self.entry())
+
+    def test_verify_task_goes_to_the_evaluator(self):
+        self.set_role("term_w4", "evaluator")
+        r = self.to("term_w1", "--title", "verify-fix app")
+        self.assertEqual(r.returncode, 9, r.stderr)
+        self.assertIn("codex-4", r.stderr)
+        self.created_nothing()
+
+    def test_override_goes_through_and_is_recorded(self):
+        self.set_role("term_w4", "evaluator")
+        r = self.to("term_w1", "--title", "verify-fix app", "--role-override", "the evaluator is busy")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.entry()["role_override"], "the evaluator is busy")
+
+    def test_empty_override_is_bad_input(self):
+        self.assertEqual(self.to("term_w1", "--role-override", "").returncode, 2)
+        self.created_nothing()
+
+    def test_role_worker_removes_the_role_and_bad_role_is_refused(self):
+        self.set_role("term_w4", "evaluator")
+        self.set_role("term_w4", "worker")
+        self.assertNotIn("role", rj(self.state)["roster"][3])
+        self.assertEqual(self.to("term_w4").returncode, 0)
+        self.assertEqual(sh([PY, ST, "roster-set", self.state, "term_w4", "--role", "boss"], SCRIPTS).returncode, 2)
+
+    def test_model_change_keeps_the_role(self):
+        self.set_role("term_w2", "evaluator")
+        sh([PY, ST, "roster-set", self.state, "term_w2", "--model", "sonnet"], SCRIPTS)
+        e = rj(self.state)["roster"][1]
+        self.assertEqual((e["model"], e["role"]), ("sonnet", "evaluator"))
+
+
 class TestFrontierGuard(TierBase):
     QUOTE = "yes, use fable for this one"
 

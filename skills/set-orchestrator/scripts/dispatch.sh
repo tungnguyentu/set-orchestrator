@@ -10,7 +10,7 @@
 #     [--agent <type>] [--agent-title <claude-1>] [--wave N] [--attempt N] \
 #     [--family ak|ce|superpowers|pstack|none] [--orca <exe>] [--force-checklist] [--resend] [--accept-gate-change] [--dry-run] \
 #     [--tier light|standard|heavy|frontier] [--tier-override "<reason>"] [--frontier-accepted "<user's words>"] \
-#     [--max-per-context N] [--keep-context "<reason>"]
+#     [--max-per-context N] [--keep-context "<reason>"] [--role-override "<reason>"]
 #
 # Steps: task-create (unless --task) -> init-checklist.py (specHash + coordinator-side spec copy
 # in <state dir>/specs/<task>.json) -> install-worker-contract.sh (no-op when current) ->
@@ -51,7 +51,10 @@
 # counted with, its own entry.
 # Exit: 0 dispatched and sent; 4 gate scripts changed (nothing created); 2 bad input; 3 already active (nothing sent); 1 an Orca step failed;
 # 5 Task tier differs from the worker's tier (nothing created); 6 not used any more (was: frontier dispatch without the user's acceptance);
-# 7 the terminal has another open Dispatch (nothing created); 8 the Claude worker's context is full (nothing created).
+# 7 the terminal has another open Dispatch (nothing created); 8 the Claude worker's context is full (nothing created);
+# 9 role mismatch (nothing created): a roster worker with role "evaluator" (orch_state.py roster-set --role evaluator)
+# takes only Tasks whose title starts with "verify-", and while the roster has an evaluator a "verify-" Task goes
+# to one. --role-override "<reason>" lets a mismatch through and stores role_override. No evaluator: no check.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -59,7 +62,7 @@ SKILL="$(cd "$HERE/.." && pwd)"
 ST="$HERE/orch_state.py"
 TO=""; TITLE=""; SPEC_FILE=""; GOAL=""; CHANGE=""; OWN=""; OOS="see Task spec"; TASK=""; DEPS=""
 SELF="${ORCA_TERMINAL_HANDLE:-${ORCA_AGENT_SESSION_ID:+orca_session_id:$ORCA_AGENT_SESSION_ID}}"; FROM_GIVEN=0; STATE=""; PANE=""; AGENT=""; AGENT_TITLE=""
-TIER=""; TIER_OVERRIDE=""; FRONTIER_QUOTE=""; OVERRIDE_GIVEN=0; QUOTE_GIVEN=0
+TIER=""; TIER_OVERRIDE=""; FRONTIER_QUOTE=""; OVERRIDE_GIVEN=0; QUOTE_GIVEN=0; ROLE_OVERRIDE=""; ROLE_GIVEN=0
 MAX_CTX=""; MAX_GIVEN=0; KEEP_CONTEXT=""; KEEP_GIVEN=0
 HARD_CTX=6  # Tasks one Claude context may take since its last reset; --keep-context stops working here
 WAVE=1; ATTEMPT=1; FAMILY=""; ORCA=""; FORCE_CL=0; DRY=0; RESEND=0; ACCEPT_GATE=()
@@ -95,9 +98,10 @@ while [ $# -gt 0 ]; do
     --tier) TIER="${2:-}"; shift 2 ;;
     --tier-override) TIER_OVERRIDE="${2:-}"; OVERRIDE_GIVEN=1; shift 2 ;;
     --frontier-accepted) FRONTIER_QUOTE="${2:-}"; QUOTE_GIVEN=1; shift 2 ;;
+    --role-override) ROLE_OVERRIDE="${2:-}"; ROLE_GIVEN=1; shift 2 ;;
     --max-per-context) MAX_CTX="${2:-}"; MAX_GIVEN=1; shift 2 ;;
     --keep-context) KEEP_CONTEXT="${2:-}"; KEEP_GIVEN=1; shift 2 ;;
-    -h|--help) sed -n '2,55p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,58p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
 done
@@ -148,6 +152,7 @@ for r in json.load(open(sys.argv[1])).get("roster") or []:
 case "$TIER" in ""|light|standard|heavy|frontier) ;; *) die "--tier must be light, standard, heavy or frontier (got '$TIER')" ;; esac
 [ "$OVERRIDE_GIVEN" = 0 ] || [ -n "$TIER_OVERRIDE" ] || die "--tier-override needs a non-empty reason"
 [ "$QUOTE_GIVEN" = 0 ] || [ -n "$FRONTIER_QUOTE" ] || die "--frontier-accepted needs the user's words (non-empty)"
+[ "$ROLE_GIVEN" = 0 ] || [ -n "$ROLE_OVERRIDE" ] || die "--role-override needs a non-empty reason"
 [ "$KEEP_GIVEN" = 0 ] || [ -n "$KEEP_CONTEXT" ] || die "--keep-context needs a reason (non-empty)"
 if [ "$MAX_GIVEN" = 0 ]; then MAX_CTX="${ORCH_MAX_TASKS_PER_CONTEXT:-3}"; fi
 case "$MAX_CTX" in ''|*[!0-9]*) die "--max-per-context / ORCH_MAX_TASKS_PER_CONTEXT must be an integer from 1 to $HARD_CTX (got '$MAX_CTX')" ;; esac
@@ -198,6 +203,25 @@ elif [ "$TIER" != "$W_TIER" ]; then
   fi
 else
   TIER_OVERRIDE=""  # nothing to override: do not record a reason for a matching dispatch
+fi
+
+# role guard: the evaluator checks work and never writes it
+W_ROLE="$(python3 "$ST" worker-info "$STATE" "$TO" role 2>/dev/null || true)"
+EVALUATORS="$(python3 "$ST" role-workers "$STATE" evaluator 2>/dev/null | paste -sd ',' - | sed 's/,/, /g')"
+IS_VERIFY=0; case "$(printf '%s' "$TITLE" | tr '[:upper:]' '[:lower:]')" in verify-*) IS_VERIFY=1 ;; esac
+ROLE_MSG=""
+if [ "$W_ROLE" = evaluator ] && [ "$IS_VERIFY" = 0 ]; then
+  ROLE_MSG="worker $AGENT_TITLE is the evaluator and takes only Tasks titled verify-<title> (got '$TITLE')"
+elif [ "$W_ROLE" != evaluator ] && [ "$IS_VERIFY" = 1 ] && [ -n "$EVALUATORS" ]; then
+  ROLE_MSG="'$TITLE' is a verify Task and worker $AGENT_TITLE is not an evaluator. Evaluators in the roster: $EVALUATORS"
+fi
+if [ -z "$ROLE_MSG" ]; then
+  ROLE_OVERRIDE=""
+elif [ -n "$ROLE_OVERRIDE" ]; then
+  echo "dispatch.sh: role override accepted: $ROLE_OVERRIDE" >&2
+else
+  echo "dispatch.sh: role mismatch: $ROLE_MSG; nothing created. Send it to a matching worker or pass --role-override \"<reason>\"." >&2
+  exit 9
 fi
 
 ITEM_ARGS=(); for it in "${ITEMS[@]}"; do ITEM_ARGS+=(--item "$it"); done
@@ -293,16 +317,16 @@ if [ -z "$DISPATCH" ]; then
     upsert "{\"task_id\": $(jstr "$TASK"), \"status\": \"dispatch_failed\", \"spec_hash\": $(jstr "$SPEC_HASH")}"; exit 1; }
   DISPATCH="$(printf '%s' "$out" | python3 "$ST" extract-id dispatch)" || { echo "dispatch.sh: no dispatch id in: $out" >&2; exit 1; }
 fi
-upsert "$(python3 - "$TASK" "$DISPATCH" "$TO" "$AGENT" "$WAVE" "$ATTEMPT" "$SPEC_HASH" "$CHECKLIST" "$REPORT" "$SPEC_COPY" "$PANE" "$AGENT_TITLE" "$(now)" "$GATE_HASH" "$TIER" "$W_MODEL" "$W_EFFORT" "$TIER_OVERRIDE" "$ACCEPTED_QUOTE" "$KEEP_CONTEXT" <<'PY'
+upsert "$(python3 - "$TASK" "$DISPATCH" "$TO" "$AGENT" "$WAVE" "$ATTEMPT" "$SPEC_HASH" "$CHECKLIST" "$REPORT" "$SPEC_COPY" "$PANE" "$AGENT_TITLE" "$(now)" "$GATE_HASH" "$TIER" "$W_MODEL" "$W_EFFORT" "$TIER_OVERRIDE" "$ACCEPTED_QUOTE" "$KEEP_CONTEXT" "$ROLE_OVERRIDE" <<'PY'
 import json, sys
-t, d, to, ag, wave, att, h, cl, rep, spec, pane, base, now, gate, tier, model, effort, override, quote, keep = sys.argv[1:21]
+t, d, to, ag, wave, att, h, cl, rep, spec, pane, base, now, gate, tier, model, effort, override, quote, keep, role_override = sys.argv[1:22]
 entry = {"task_id": t, "dispatch_id": d, "terminal": to, "agent": ag, "wave": int(wave),
          "attempt": int(att), "status": "dispatched", "started": now, "settled": None,
          "spec_hash": h, "checklist": cl, "report": rep, "spec_path": spec, "pane": pane,
          "base_title": base, "gate_hash": gate}
 # optional keys are written only when known, so a --resend without them keeps the earlier values
 for key, val in (("tier", tier), ("model", model), ("effort", effort), ("tier_override", override),
-                 ("frontier_quote", quote), ("keep_context", keep)):
+                 ("frontier_quote", quote), ("keep_context", keep), ("role_override", role_override)):
     if val:
         entry[key] = val
 print(json.dumps(entry))

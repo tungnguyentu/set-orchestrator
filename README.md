@@ -103,6 +103,15 @@ If you run the application yourself and paste each error back, you are the verif
 
 The final report names the proof each visible Task produced (screenshot, recording or output), so you review the result and not every line. `scope-check.py` adds a `human review:` block for the files where a person stays in the loop: migrations, SQL, deploy, infrastructure, CI and `.env` files. When the same worker mistake appears a second time, the orchestrator stops repeating the correction in briefs and dispatches a Task that encodes it in the highest layer that can hold it: the code structure first, then a lint rule, a type, a test or a CI check, then one line in `AGENTS.md`, and human review last. Detail: `references/coordinator-loop.md`, sections "Show proof, not diffs" and "When a mistake comes back".
 
+### Outcome first, a skeptical verifier, and a harness that is reviewed
+
+These rules follow Anthropic's article [Harness design for long-running application development](https://www.anthropic.com/research/harness-design-long-running-apps).
+
+- When you give one or two sentences for work that needs several Tasks, the orchestrator first writes the outcome in about ten lines (what a user can do at the end, what stays out, the technical decisions every Task shares) and shows it with the first wave. It does not wait for a yes unless the outcome holds a choice only you can make. The final report compares the result with that outcome line by line.
+- Roles. With three or more workers, `on` marks one as the evaluator (`orch_state.py roster-set <state> <handle> --role evaluator`): it takes only `verify-<title>` Tasks and never writes product code, which `dispatch.sh` enforces (exit 9, `--role-override "<reason>"`). When a Codex worker is open and is not the evaluator, it writes the outcome as a `plan-<title>` Task (this rule is the maintainer's, not the article's); otherwise the orchestrator writes it. The other workers build.
+- A `verify-<title>` Task for something a user can see uses the feature in the running application, names every stub, and reports every doubt as a finding. One failed item fails the verification. When a defect passes a verify Task, the orchestrator writes that case into the verification skill's feature map.
+- Each part of the harness holds an assumption about what a model cannot do alone. When a worker model changes, the orchestrator checks each part against the recorded numbers and proposes to remove one part at a time. Detail: `references/model-routing.md`, section "Review the harness when a model changes".
+
 ### Own subagent or a worker
 
 Every change to the product goes to a worker in another terminal, through the checklist gate. Read-only side work (a search across many files, a long log, a review of a settled diff, a comparison of two options) can go to the orchestrator's own subagent instead: it is faster and needs no brief, no checklist and no settlement. A subagent never edits files and never closes a task. The cases and the rules are in `references/coordinator-loop.md`, section "Own subagent or a worker".
