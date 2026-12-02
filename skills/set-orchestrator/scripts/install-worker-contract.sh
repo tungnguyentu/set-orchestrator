@@ -51,6 +51,8 @@ force = force == "1"
 TAIL = ("In a Pi terminal a skill is called as `/skill:<name>` without any plugin prefix, for example "
         "`/skill:ak-cook` or `/skill:poteto-mode`. "
         "In a Codex terminal a skill is called with `$`, for example `$pstack:poteto-mode`. "
+        "In an OpenCode terminal a skill has no slash command and no plugin prefix: load it by its name with "
+        "the skill tool, for example the skill `poteto-mode` or `ak-cook`. "
         "If a named skill is not installed in this terminal, say so in your worker_done summary and work without it.")
 
 rows = {}

@@ -3,7 +3,8 @@
 # bypass-permissions flag, and wait until Orca reports the agent identity.
 #
 # Usage: open-agents.sh --pane <worktreePath> --open <spec> [--next <n>] [--orca <exe>]
-#   --open   comma list of <agent>[:<count>][@<model>[/<effort>]], agents: claude, grok, codex, agy, pi
+#   --open   comma list of <agent>[:<count>][@<model>[/<effort>]], agents: claude, grok, codex, agy, pi, opencode
+#            OpenCode takes its model as provider/model and has no effort: opencode@anthropic/claude-sonnet-4-5
 #            e.g. claude:2@sonnet,claude@opus/high,codex. Without @model the agent uses its default.
 #   --next   first number to use in the "<agent>-<n>" title (default 1)
 # Prints one JSON object per line: {"handle","agent","title","ok","error","model","effort"}.
@@ -30,6 +31,12 @@ done
 # ORCH_PI_CMD="/opt/homebrew/bin/node /opt/homebrew/bin/pi". CC_LAUNCH keeps the shared
 # Serena wrapper when it is installed; CLAUDE_CONFIG_DIR is inherited from the
 # orchestrator so the worker uses the same account.
+# OpenCode starts with --auto (it approves every permission that its configuration does not deny). Its
+# installer puts the binary in ~/.opencode/bin, which is not always on PATH; ORCH_OPENCODE_CMD replaces it.
+OC_CMD="${ORCH_OPENCODE_CMD:-}"
+if [ -z "$OC_CMD" ]; then
+  if command -v opencode >/dev/null 2>&1 || [ ! -x "$HOME/.opencode/bin/opencode" ]; then OC_CMD="opencode"; else OC_CMD="$HOME/.opencode/bin/opencode"; fi
+fi
 CC_LAUNCH="$HOME/.local/bin/cc-launch"
 [ -x "$CC_LAUNCH" ] || CC_LAUNCH="claude"
 launch_cmd() {  # <agent> [model] [effort]
@@ -40,6 +47,7 @@ launch_cmd() {  # <agent> [model] [effort]
     codex) printf 'codex --dangerously-bypass-approvals-and-sandbox%s%s' "${m:+ -m $m}" "${e:+ -c model_reasoning_effort=$e}" ;;
     agy|antigravity) printf 'agy --dangerously-skip-permissions%s%s' "${m:+ --model $m}" "${e:+ --effort $e}" ;;
     pi) printf '%s%s%s' "${ORCH_PI_CMD:-pi}" "${m:+ --model $m}" "${e:+ --thinking $e}" ;;
+    opencode) printf '%s --auto%s' "$OC_CMD" "${m:+ -m $m}" ;;
     *) return 1 ;;
   esac
 }
@@ -62,15 +70,21 @@ for item in "${items[@]}"; do
   base="${item%%@*}"; model=""; effort=""
   if [ "$item" != "$base" ]; then
     model="${item#*@}"
-    case "$model" in */*) effort="${model#*/}"; model="${model%%/*}" ;; esac
-    if ! safe_id "$model" || { [ -n "$effort" ] && ! safe_id "$effort"; }; then
+    if [ "${base%%:*}" = opencode ]; then
+      # provider/model is one model id for OpenCode, and it has no effort flag
+      case "$model" in
+        */*/*) emit "" "$base" "" 0 "OpenCode takes <provider>/<model> and no effort in '$item'"; rc=1; continue ;;
+        */*) if ! safe_id "${model%%/*}" || ! safe_id "${model#*/}"; then emit "" "$base" "" 0 "bad model in '$item' (use opencode@<provider>/<model>)"; rc=1; continue; fi ;;
+        *) emit "" "$base" "" 0 "OpenCode needs <provider>/<model> in '$item' (list them with: opencode models)"; rc=1; continue ;;
+      esac
+    elif case "$model" in */*) effort="${model#*/}"; model="${model%%/*}" ;; esac; ! safe_id "$model" || { [ -n "$effort" ] && ! safe_id "$effort"; }; then
       emit "" "$base" "" 0 "bad model or effort in '$item' (use <agent>[:<count>][@<model>[/<effort>]])"; rc=1; continue
     fi
   fi
   agent="${base%%:*}"; count=1
   [ "$base" != "$agent" ] && count="${base#*:}"
   case "$count" in ''|*[!0-9]*) emit "" "$agent" "" 0 "bad count in '$item'"; rc=1; continue ;; esac
-  cmd="$(launch_cmd "$agent" "$model" "$effort")" || { emit "" "$agent" "" 0 "unknown agent id (use claude, grok, codex, agy, pi)"; rc=1; continue; }
+  cmd="$(launch_cmd "$agent" "$model" "$effort")" || { emit "" "$agent" "" 0 "unknown agent id (use claude, grok, codex, agy, pi, opencode)"; rc=1; continue; }
   want="$(identity_of "$agent")"
   i=0
   while [ "$i" -lt "$count" ]; do
