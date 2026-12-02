@@ -13,6 +13,8 @@
 #   what was removed or hidden before) and prints the hits; Claude Code adds them to the context next
 #   to the prompt. Lines the user quoted ("> ...") are left out when their own words are 3 or more.
 #   Skipped for a prompt that starts with "/" or "<" or has fewer than 3 words.
+#   When the roster has a planner (a Codex worker whose role is not evaluator), it also prints one
+#   line that names it: requirement analysis, plans and the outcome go to that worker, not to you.
 #   It also appends the prompt (not one that starts with "/" or "<") to
 #   <state dir>/user-said/<state file name>l, one JSON line {at, text}; the last 200 are kept. The
 #   resume hook prints the last ones back after a compaction, word for word.
@@ -114,6 +116,19 @@ if event == "UserPromptSubmit":
         prompt = own  # the user's own words, without the lines they quoted
     if prompt[:1] in ("/", "<") or len(set(words(prompt))) < 3:
         sys.exit(0)
+    try:
+        with open(state, encoding="utf-8") as f:
+            roster = (json.load(f) or {}).get("roster") or []
+        planner = next((r for r in roster if isinstance(r, dict) and str(r.get("agent") or "").startswith("codex")
+                        and r.get("role") != "evaluator" and r.get("handle")), None)
+    except Exception:
+        planner = None
+    if planner:
+        print(f"Planner of this Run: {planner.get('title') or 'codex'} ({planner['handle']}). When this prompt asks you "
+              "to analyze the requirements, to plan, to design, or it is a short request for work of several Tasks, "
+              "do not write the analysis or the plan yourself: dispatch it to the planner as a Task titled "
+              "plan-<title> (coordinator-loop.md, \"Roles: planner and evaluator\"). Give it the user's words and "
+              "what you already found; read its file, correct it against the user's words, then show it.")
     hits = lookup(prompt, 3)
     if hits:
         print("Work log lookup for this prompt (automatic, from the pane's Tasks and commits; some lines can be "

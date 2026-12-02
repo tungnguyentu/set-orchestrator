@@ -323,7 +323,24 @@ class TestAskHook(TestWorklog):
         for prompt in ("làm", "ok đi", "/set-orchestrator status of the pane", "<task-notification> nút import chi phí",
                        "kubernetes helm terraform"):
             with self.subTest(prompt=prompt):
-                self.assertEqual(self.hook({"hook_event_name": "UserPromptSubmit", "prompt": prompt}), "")
+                out = self.hook({"hook_event_name": "UserPromptSubmit", "prompt": prompt})
+                self.assertNotIn("Work log lookup", out)
+                if prompt != "kubernetes helm terraform":  # a real prompt with no hit still names the planner
+                    self.assertEqual(out, "")
+
+    def test_user_prompt_names_the_planner(self):
+        path = os.path.join(self.state_dir, "term_self.json")
+        st = base.rj(path)
+        st["roster"] = [{"handle": "term_e", "agent": "codex", "title": "codex-1", "role": "evaluator"},
+                        {"handle": "term_p", "agent": "codex", "title": "codex-2"},
+                        {"handle": "term_c", "agent": "claude", "title": "claude-3"}]
+        base.wj(path, st)
+        out = self.hook({"hook_event_name": "UserPromptSubmit", "prompt": "phân tích đầu bài giúp tôi"})
+        self.assertIn("Planner of this Run: codex-2 (term_p)", out)
+        self.assertEqual(self.hook({"hook_event_name": "UserPromptSubmit", "prompt": "ok đi"}), "")
+        st["roster"] = st["roster"][:1] + st["roster"][2:]  # the only Codex is the evaluator: no planner
+        base.wj(path, st)
+        self.assertNotIn("Planner", self.hook({"hook_event_name": "UserPromptSubmit", "prompt": "phân tích đầu bài giúp tôi"}))
 
     def test_silent_outside_the_orchestrator(self):
         for payload in ({"hook_event_name": "Stop", "last_assistant_message": self.QUESTION},
