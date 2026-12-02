@@ -455,6 +455,8 @@ class TestScopeCheck(GuardBase):
         contract = os.path.join(self.repo, ".orca", "worker-contract.md")
         self.assertEqual(sh(cmd, self.repo, self.env).returncode, 0)
         self.assertNotIn("verification skill", rd(contract))
+        self.assertNotIn("share a screen", rd(contract))
+        self.assertIn("other callers use", rd(contract))  # every family gets the callers rule
         skill = os.path.join(self.repo, ".claude", "skills", "verify-shop")
         os.makedirs(os.path.join(self.repo, ".claude", "skills", "verify-empty"))  # no SKILL.md: not a skill
         os.makedirs(skill)

@@ -104,6 +104,12 @@ if verify:
                       "worker_done, the way a user would, and put the proof (what you did, what you saw, the path of the "
                       "screenshot or output) in your report. Do not ask the user to test for you. When you had to find "
                       "a feature that the map does not describe, add it to the map in the same commit.")
+    context_block += (" After your own feature works, also use the features in the map that share a screen, a table or "
+                      "a module with your change, and report each one as unchanged or different.")
+# every family: a new feature must not break an old one
+context_block += (" When you change code that other callers use (a shared function, component, table or endpoint), find "
+                  "those callers, run their tests or use their features before worker_done, and name each caller with "
+                  "its result in your report. Never weaken or skip an existing test to make your change pass.")
 skill_block = None  # taken from rendered template
 
 tpl = open(template, encoding="utf-8").read()

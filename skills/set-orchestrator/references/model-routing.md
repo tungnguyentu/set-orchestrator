@@ -94,7 +94,7 @@ A worker that starts its own subagents sets their model explicitly. Defaults dif
 
 ## Context is not free
 
-A large context window is a limit, not a target. Keep briefs short, keep the `/clear` rule for reused workers (`fresh-worker.sh`; `dispatch.sh` enforces it), and keep the 300k auto-compact window. Cheap cached input does not repair the quality loss of a bloated context.
+A large context window is a limit, not a target. Keep briefs short, keep the `/clear` rule for reused workers (`fresh-worker.sh`; `dispatch.sh` enforces it), and keep the 400k auto-compact window. Cheap cached input does not repair the quality loss of a bloated context.
 
 ## What to measure
 
