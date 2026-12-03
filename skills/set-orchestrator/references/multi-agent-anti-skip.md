@@ -92,7 +92,7 @@ Limit: this stops a worker that edits the gate it is told to run, not a same-use
 - One active concern per Task; more than ~8 observable steps means more Tasks chained with `--deps`.
 - For risky or multi-step work add `verify-<title>`: a Task that depends on the implement Task (`--deps '["<implement task id>"]'`), dispatched to a different idle terminal when one exists (any agent type), with its own checklist: rerun the acceptance commands, run `verify-checklist.py --checklist <implement checklist> --expect-spec-hash <implement spec_hash> --protected-diff --rerun-acceptance` (the coordinator puts the hash in its spec), read the diff against Ownership and Done-when, and report findings with file:line. Its spec says: "Do not trust the implement worker's worker_done body or report; check the tree yourself. Do not fix anything; report."
 - For a Task that changes something a user can see, the verify Task also uses the feature in the running application, names stubs, and reports every doubt as a finding (`coordinator-loop.md`, "Verify Task").
-- When the roster has a worker with `role: evaluator`, `dispatch.sh` sends `verify-<title>` Tasks only to it and nothing else to it (exit 9, `--role-override "<reason>"`).
+- When the roster has a worker with `role: evaluator`, `dispatch.sh` sends `verify-<title>` Tasks only to it and nothing else to it (exit 9, `--role-override "<reason>"`). The first Codex worker that is not the evaluator is the planner: it takes only `plan-<title>` Tasks, and `verify-<title>` Tasks when the roster has no evaluator (same exit 9).
 - A verify Task that fails sends the implement Task to retry (same rules as a failed Task).
 
 ## 5. Protected paths, no test tampering

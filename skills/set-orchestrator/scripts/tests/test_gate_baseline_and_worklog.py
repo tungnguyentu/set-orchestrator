@@ -139,7 +139,7 @@ class TestKeepContextHardCap(GuardBase):
 
     def test_other_agents_are_not_capped(self):
         self.seed_n(9, "term_w3")
-        self.assertEqual(self.to("term_w3").returncode, 0)
+        self.assertEqual(self.to("term_w3", "--title", "plan-app").returncode, 0)  # the Codex worker is the planner
 
 
 class TestWorklog(GuardBase):

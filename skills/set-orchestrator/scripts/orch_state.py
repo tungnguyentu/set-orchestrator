@@ -30,6 +30,9 @@
                                                  write the worker's new model (and effort) or its role into its
                                                  roster[] entry; an evaluator takes verify-* Tasks only
   orch_state.py role-workers STATE ROLE          print "title (model)" of each roster worker whose role is ROLE
+  orch_state.py planner STATE                    print "handle<TAB>title<TAB>locked|open" of the planner (the first Codex
+                                                 worker that is not the evaluator); nothing when there is none.
+                                                 "locked": it takes only plan- and verify- Tasks (dispatch.sh exit 9)
   orch_state.py extract-id KIND < orca.json     print result.<KIND>.id (KIND = task | dispatch)
   orch_state.py parse-done-when SPEC_FILE        print the numbered Done-when items, one per line
   orch_state.py gate-snapshot STATE SCRIPTS_DIR [--accept-gate-change]
@@ -116,6 +119,20 @@ def roster_entry(state, handle):
         if r.get("handle") == handle:
             return r
     return {}
+
+
+def planner(state):
+    """(entry, locked) of the planner: the first Codex worker of the roster that is not the evaluator.
+
+    locked is False when no other worker could build (every other worker is the evaluator, or there
+    is none): then the planner also takes implement Tasks. (None, False) when the roster has no such worker.
+    """
+    roster = [r for r in state.get("roster") or [] if isinstance(r, dict) and r.get("handle")]
+    for r in roster:
+        kind = str(r.get("agent") or r.get("title") or "").lower()
+        if kind.startswith("codex") and r.get("role") != "evaluator":
+            return r, any(o is not r and o.get("role") != "evaluator" for o in roster)
+    return None, False
 
 
 def accept_frontier(path, task_id, quote):
@@ -429,6 +446,11 @@ def main(argv):
         for r in load(argv[2]).get("roster") or []:
             if (r.get("role") or "worker") == argv[3]:
                 print(f"{r.get('title') or r.get('handle')} ({r.get('model') or 'unknown'})")
+        return 0
+    if cmd == "planner":
+        r, locked = planner(load(argv[2]))
+        if r:
+            print(f"{r['handle']}\t{r.get('title') or r['handle']}\t{'locked' if locked else 'open'}")
         return 0
     if cmd == "accept-frontier":
         i = argv.index("--quote") if "--quote" in argv else -1

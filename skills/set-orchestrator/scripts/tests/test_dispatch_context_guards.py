@@ -309,7 +309,7 @@ class TestContextGuard(GuardBase):
 
     def test_non_claude_worker_is_not_checked(self):
         self.seed_n(6, "term_w3")
-        r = self.to("term_w3")
+        r = self.to("term_w3", "--title", "plan-app")  # the Codex worker is the planner
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_agent_comes_from_the_roster_before_the_flag(self):

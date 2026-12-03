@@ -103,7 +103,7 @@ class TestTierGuard(TierBase):
         self.created_nothing()
 
     def test_unrecognized_model_counts_as_standard(self):
-        self.assertEqual(self.to("term_w4", "--tier", "standard").returncode, 0)
+        self.assertEqual(self.to("term_w4", "--tier", "standard", "--title", "plan-app").returncode, 0)
         self.assertEqual(self.entry()["tier"], "standard")
 
     def test_no_tier_still_works_with_warning(self):
@@ -165,8 +165,55 @@ class TestRoleGuard(TierBase):
         self.set_role("term_w4", "evaluator")
         self.set_role("term_w4", "worker")
         self.assertNotIn("role", rj(self.state)["roster"][3])
-        self.assertEqual(self.to("term_w4").returncode, 0)
+        self.assertEqual(self.to("term_w4", "--title", "plan-app").returncode, 0)
         self.assertEqual(sh([PY, ST, "roster-set", self.state, "term_w4", "--role", "boss"], SCRIPTS).returncode, 2)
+
+    def test_planner_refuses_an_implement_task(self):
+        r = self.to("term_w4")
+        self.assertEqual(r.returncode, 9, r.stderr)
+        self.assertIn("is the planner", r.stderr)
+        self.created_nothing()
+
+    def test_planner_takes_a_plan_task(self):
+        self.assertEqual(self.to("term_w4", "--title", "Plan-import flow").returncode, 0)
+        self.assertNotIn("role_override", self.entry())
+
+    def test_planner_takes_a_verify_task_without_an_evaluator(self):
+        self.assertEqual(self.to("term_w4", "--title", "verify-fix app").returncode, 0)
+        self.assertNotIn("role_override", self.entry())
+
+    def test_planner_does_not_verify_while_an_evaluator_exists(self):
+        self.set_role("term_w2", "evaluator")
+        r = self.to("term_w4", "--title", "verify-fix app")
+        self.assertEqual(r.returncode, 9, r.stderr)
+        self.assertIn("claude-2", r.stderr)
+
+    def test_planner_override_is_recorded(self):
+        r = self.to("term_w4", "--role-override", "the user sent this one to Codex")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.entry()["role_override"], "the user sent this one to Codex")
+
+    def test_evaluator_codex_is_not_the_planner_and_the_next_codex_is(self):
+        st = rj(self.state)
+        st["roster"].append({"handle": "term_w5", "agent": "codex", "title": "codex-5", "model": "unknown"})
+        wj(self.state, st)
+        self.set_role("term_w4", "evaluator")
+        out = sh([PY, ST, "planner", self.state], SCRIPTS).stdout.strip()
+        self.assertEqual(out, "term_w5\tcodex-5\tlocked")
+        self.assertEqual(self.to("term_w5").returncode, 9)
+
+    def test_no_lock_when_no_other_worker_can_build(self):
+        st = rj(self.state)
+        st["roster"] = [st["roster"][3], dict(st["roster"][0], role="evaluator")]
+        wj(self.state, st)
+        self.assertTrue(sh([PY, ST, "planner", self.state], SCRIPTS).stdout.strip().endswith("\topen"))
+        self.assertEqual(self.to("term_w4").returncode, 0)
+
+    def test_second_codex_stays_a_generator(self):
+        st = rj(self.state)
+        st["roster"].append({"handle": "term_w5", "agent": "codex", "title": "codex-5", "model": "unknown"})
+        wj(self.state, st)
+        self.assertEqual(self.to("term_w5").returncode, 0)
 
     def test_model_change_keeps_the_role(self):
         self.set_role("term_w2", "evaluator")

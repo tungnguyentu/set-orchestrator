@@ -47,14 +47,18 @@ try:
     roster = [r for r in st.get("roster") or [] if isinstance(r, dict) and r.get("handle")]
     if roster:
         lines.append(f"Your workers in this pane ({len(roster)}); they are still open, do not open new ones:")
-        planner_seen = False
+        try:
+            sys.path.insert(0, here)
+            import orch_state
+            planner, locked = orch_state.planner(st)
+        except Exception:
+            planner, locked = None, False
         for r in roster[:12]:
             model = "/".join(x for x in (short(r.get("model"), 30), short(r.get("effort"), 12))
                              if x and x != "unknown") or "model unknown"
             role = ("evaluator: verify Tasks only" if r.get("role") == "evaluator" else
-                    "planner: analysis and plans go to it" if str(r.get("agent") or "").startswith("codex") and not planner_seen
-                    else "")
-            planner_seen = planner_seen or role.startswith("planner")
+                    ("planner: analysis and plans go to it" + (", plan- and verify- Tasks only" if locked else ""))
+                    if planner is not None and r.get("handle") == planner.get("handle") else "")
             lines.append(f"- {short(r.get('title'), 30) or '?'} ({short(r.get('agent'), 20) or '?'}, {model}): "
                          f"{short(r.get('handle'))}" + (f" [{role}]" if role else ""))
         if len(roster) > 12:

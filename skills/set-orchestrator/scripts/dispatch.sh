@@ -54,7 +54,9 @@
 # 7 the terminal has another open Dispatch (nothing created); 8 the Claude worker's context is full (nothing created);
 # 9 role mismatch (nothing created): a roster worker with role "evaluator" (orch_state.py roster-set --role evaluator)
 # takes only Tasks whose title starts with "verify-", and while the roster has an evaluator a "verify-" Task goes
-# to one. --role-override "<reason>" lets a mismatch through and stores role_override. No evaluator: no check.
+# to one. The planner (orch_state.py planner: the first Codex worker that is not the evaluator) takes only Tasks whose
+# title starts with "plan-" or "verify-", as long as another worker that is not the evaluator can build.
+# --role-override "<reason>" lets a mismatch through and stores role_override. No evaluator and no planner: no check.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -101,7 +103,7 @@ while [ $# -gt 0 ]; do
     --role-override) ROLE_OVERRIDE="${2:-}"; ROLE_GIVEN=1; shift 2 ;;
     --max-per-context) MAX_CTX="${2:-}"; MAX_GIVEN=1; shift 2 ;;
     --keep-context) KEEP_CONTEXT="${2:-}"; KEEP_GIVEN=1; shift 2 ;;
-    -h|--help) sed -n '2,58p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,60p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
 done
@@ -205,12 +207,16 @@ else
   TIER_OVERRIDE=""  # nothing to override: do not record a reason for a matching dispatch
 fi
 
-# role guard: the evaluator checks work and never writes it
+# role guard: the evaluator checks work and never writes it; the planner plans and never builds
+PLANNER="$(python3 "$ST" planner "$STATE" 2>/dev/null || true)"
+IS_PLAN=0; case "$(printf '%s' "$TITLE" | tr '[:upper:]' '[:lower:]')" in plan-*) IS_PLAN=1 ;; esac
 W_ROLE="$(python3 "$ST" worker-info "$STATE" "$TO" role 2>/dev/null || true)"
 EVALUATORS="$(python3 "$ST" role-workers "$STATE" evaluator 2>/dev/null | paste -sd ',' - | sed 's/,/, /g')"
 IS_VERIFY=0; case "$(printf '%s' "$TITLE" | tr '[:upper:]' '[:lower:]')" in verify-*) IS_VERIFY=1 ;; esac
 ROLE_MSG=""
-if [ "$W_ROLE" = evaluator ] && [ "$IS_VERIFY" = 0 ]; then
+if [ -n "$PLANNER" ] && [ "${PLANNER%%$'\t'*}" = "$TO" ] && [ "${PLANNER##*$'\t'}" = locked ] && [ "$IS_PLAN" = 0 ] && [ "$IS_VERIFY" = 0 ]; then
+  ROLE_MSG="worker $AGENT_TITLE is the planner (the Codex worker of this roster) and takes only Tasks titled plan-<title> or verify-<title> (got '$TITLE')"
+elif [ "$W_ROLE" = evaluator ] && [ "$IS_VERIFY" = 0 ]; then
   ROLE_MSG="worker $AGENT_TITLE is the evaluator and takes only Tasks titled verify-<title> (got '$TITLE')"
 elif [ "$W_ROLE" != evaluator ] && [ "$IS_VERIFY" = 1 ] && [ -n "$EVALUATORS" ]; then
   ROLE_MSG="'$TITLE' is a verify Task and worker $AGENT_TITLE is not an evaluator. Evaluators in the roster: $EVALUATORS"

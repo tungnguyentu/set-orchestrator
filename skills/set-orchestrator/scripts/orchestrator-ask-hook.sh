@@ -118,17 +118,20 @@ if event == "UserPromptSubmit":
         sys.exit(0)
     try:
         with open(state, encoding="utf-8") as f:
-            roster = (json.load(f) or {}).get("roster") or []
-        planner = next((r for r in roster if isinstance(r, dict) and str(r.get("agent") or "").startswith("codex")
-                        and r.get("role") != "evaluator" and r.get("handle")), None)
+            st = json.load(f) or {}
+        sys.path.insert(0, here)
+        import orch_state
+        planner, locked = orch_state.planner(st)
     except Exception:
-        planner = None
+        planner, locked = None, False
     if planner:
         print(f"Planner of this Run: {planner.get('title') or 'codex'} ({planner['handle']}). When this prompt asks you "
               "to analyze the requirements, to plan, to design, or it is a short request for work of several Tasks, "
               "do not write the analysis or the plan yourself: dispatch it to the planner as a Task titled "
               "plan-<title> (coordinator-loop.md, \"Roles: planner and evaluator\"). Give it the user's words and "
-              "what you already found; read its file, correct it against the user's words, then show it.")
+              "what you already found; read its file, correct it against the user's words, then show it."
+              + (" It takes only plan- and verify- Tasks (dispatch.sh exit 9): send implement Tasks to the other workers."
+                 if locked else ""))
     hits = lookup(prompt, 3)
     if hits:
         print("Work log lookup for this prompt (automatic, from the pane's Tasks and commits; some lines can be "
