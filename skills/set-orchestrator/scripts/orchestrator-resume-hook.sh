@@ -63,6 +63,13 @@ try:
                          f"{short(r.get('handle'))}" + (f" [{role}]" if role else ""))
         if len(roster) > 12:
             lines.append(f"- and {len(roster) - 12} more in the state file")
+    try:
+        sys.path.insert(0, here)
+        import verify_skill
+        if verify_skill.reminder(st, path):
+            lines.append(verify_skill.reminder(st, path))
+    except Exception:
+        pass
     if open_d:
         lines.append("Dispatches still open (wait for worker_done, then settle):")
         for d in open_d[:8]:

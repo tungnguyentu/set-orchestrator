@@ -123,7 +123,7 @@ if event == "UserPromptSubmit":
         import orch_state
         planner, locked = orch_state.planner(st)
     except Exception:
-        planner, locked = None, False
+        planner, locked, st = None, False, {}
     if planner:
         print(f"Planner of this Run: {planner.get('title') or 'codex'} ({planner['handle']}). When this prompt asks you "
               "to analyze the requirements, to plan, to design, or it is a short request for work of several Tasks, "
@@ -132,6 +132,14 @@ if event == "UserPromptSubmit":
               "what you already found; read its file, correct it against the user's words, then show it."
               + (" It takes only plan- and verify- Tasks (dispatch.sh exit 9): send implement Tasks to the other workers."
                  if locked else ""))
+    try:
+        sys.path.insert(0, here)
+        import verify_skill
+        line = verify_skill.reminder(st, state)
+    except Exception:
+        line = ""
+    if line:
+        print(line)
     hits = lookup(prompt, 3)
     if hits:
         print("Work log lookup for this prompt (automatic, from the pane's Tasks and commits; some lines can be "
