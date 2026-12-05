@@ -39,15 +39,20 @@ if [ -z "$OC_CMD" ]; then
 fi
 CC_LAUNCH="$HOME/.local/bin/cc-launch"
 [ -x "$CC_LAUNCH" ] || CC_LAUNCH="claude"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The user's own launch command for an agent type (roles.py launch-set, for example `cc2` or
+# `codex --yolo`) replaces the built-in command and its permission flag; model and effort are still added.
 launch_cmd() {  # <agent> [model] [effort]
-  local m="${2:-}" e="${3:-}"
-  case "$1" in
-    claude) printf '%s%s --permission-mode auto%s%s' "${CLAUDE_CONFIG_DIR:+CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR }" "$CC_LAUNCH" "${m:+ --model $m}" "${e:+ --effort $e}" ;;
-    grok) printf 'grok --permission-mode bypassPermissions%s%s' "${m:+ -m $m}" "${e:+ --effort $e}" ;;
-    codex) printf 'codex --dangerously-bypass-approvals-and-sandbox%s%s' "${m:+ -m $m}" "${e:+ -c model_reasoning_effort=$e}" ;;
-    agy|antigravity) printf 'agy --dangerously-skip-permissions%s%s' "${m:+ --model $m}" "${e:+ --effort $e}" ;;
-    pi) printf '%s%s%s' "${ORCH_PI_CMD:-pi}" "${m:+ --model $m}" "${e:+ --thinking $e}" ;;
-    opencode) printf '%s --auto%s' "$OC_CMD" "${m:+ -m $m}" ;;
+  local m="${2:-}" e="${3:-}" a="$1" own=""
+  [ "$a" = antigravity ] && a=agy
+  own="$(python3 "$HERE/roles.py" launch-get "$a" 2>/dev/null || true)"
+  case "$a" in
+    claude) printf '%s%s%s' "${own:-${CLAUDE_CONFIG_DIR:+CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR }$CC_LAUNCH --permission-mode auto}" "${m:+ --model $m}" "${e:+ --effort $e}" ;;
+    grok) printf '%s%s%s' "${own:-grok --permission-mode bypassPermissions}" "${m:+ -m $m}" "${e:+ --effort $e}" ;;
+    codex) printf '%s%s%s' "${own:-codex --dangerously-bypass-approvals-and-sandbox}" "${m:+ -m $m}" "${e:+ -c model_reasoning_effort=$e}" ;;
+    agy) printf '%s%s%s' "${own:-agy --dangerously-skip-permissions}" "${m:+ --model $m}" "${e:+ --effort $e}" ;;
+    pi) printf '%s%s%s' "${own:-${ORCH_PI_CMD:-pi}}" "${m:+ --model $m}" "${e:+ --thinking $e}" ;;
+    opencode) printf '%s%s' "${own:-$OC_CMD --auto}" "${m:+ -m $m}" ;;
     *) return 1 ;;
   esac
 }

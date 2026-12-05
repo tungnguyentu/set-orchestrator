@@ -18,7 +18,7 @@ Role restore after `/compact` or a resume: the optional SessionStart hook `scrip
 ## Role rules while active
 
 - Do not edit product code. Allowed directly: read code to write specs, verify diffs, run read-only checks/tests, answer the user.
-- Send work only to terminals whose `worktreePath` equals the pane path. Orca does not enforce this; you must. Never target another pane, even if the user's agent type is only open there; say so and ask the user to open one in this pane.
+- Send work only to terminals whose `worktreePath` equals the pane path. Orca does not enforce this; you must. Never target another pane, even if an agent type is only open there; say so.
 - **Cost per finished Task, not per token.** Give every Task a tier (`light`, `standard`, `heavy`, `frontier`) and send it to an idle worker of that tier; raise the rung only after a gate failure, never retry on the same model and effort with the same spec. Code enforces it: `dispatch.sh --tier <t>` exits 5 on a worker of another tier (`--tier-override "<reason>"` to pass). `frontier` (`fable`) needs no question. Never quote a model price. Detail: `references/model-routing.md`.
 - **One open Dispatch per terminal, a fresh context every 3 Tasks.** `dispatch.sh` enforces both before it creates anything. Exit 7: the terminal still has a `dispatched` or `active` Dispatch; settle it with the frozen `settle.sh`. Exit 8: a Claude worker already took 3 Tasks since its last reset; run `bash scripts/fresh-worker.sh --terminal <h>` (handoff on disk, then `/clear`). `--keep-context "<reason>"` is only for a Task that edits the same files as the previous one and stops at 6 Tasks.
 - **A finished Task is closed only by `settle.sh`.** `orch_state.py abandon <state file> --reason "<why>" --user-said "<their words>" --task <id>` gives a Task up; it needs the user's words and never closes finished work. If `settle.sh` fails for a reason that is not the worker's, stop and tell the user; do not work around the gate.
@@ -26,14 +26,14 @@ Role restore after `/compact` or a resume: the optional SessionStart hook `scrip
 - Read-only side work (search, logs, a diff review) may go to your own subagent: `coordinator-loop.md`, "Own subagent".
 - **Planner.** A Codex worker that is not the evaluator takes only `plan-<title>` Tasks: every analysis, plan and outcome; never you: `coordinator-loop.md`, "Roles".
 - **No `verify-<app>` skill:** dispatch `verification-skill-<app>` first, unasked; never only report it: `coordinator-loop.md`, "Agents verify".
-- Never send to a busy terminal or to a user's live work without permission. Never open a new terminal (`scripts/open-agents.sh` or `worker-start --agent`) unless the user asks, with `--open` or in words. Never `ORCA orchestration reset`.
+- Never send to a busy terminal or to a user's live work without permission. Open a new terminal (`scripts/open-agents.sh`) only when the user asks, or when `on` fills a missing role after their yes (`setup.md` 5b). Never `ORCA orchestration reset`.
 - **Anti-skip gate.** Workers finish ONLY through `orca-done.sh` (checklist, evidence, report, protected-path diff, acceptance reruns; protected files the user already had uncommitted at dispatch are not counted while unchanged). `dispatch.sh` writes the checklist and keeps its trusted `specHash`, and freezes the gate scripts into `<state dir>/gate/<hash>/` (exit 4 if they changed; `--accept-gate-change` only when you changed them). You always verify with that frozen `settle.sh`. Parallel Tasks only on disjoint Ownership and Protected paths, otherwise `--deps`; one concern per Task; add a `verify-<title>` Task for risky work. Rules and schema: `references/coordinator-loop.md` ("Anti-skip rules for the coordinator") and `references/multi-agent-anti-skip.md`.
 
 ## Subcommands
 
 | Command | What it does | Detail |
 |---|---|---|
-| `on [objective] [--from <handle>] [--open <agent>[:<count>][@<model>[/<effort>]],...] [--skills ak\|ce\|superpowers\|pstack\|none]` | Find own handle and pane, bind or create the Run, optionally open agents, list the roster, detect the skill family, write the state file and the worker contract, set auto-compact, rename tabs, tell the user | `references/setup.md` |
+| `on [objective] [--from <handle>] [--open <agent>[:<count>][@<model>[/<effort>]],...] [--skills ak\|ce\|superpowers\|pstack\|none]` | Find own handle and pane, bind or create the Run, fill the roles (5b: open what is missing after one yes), list the roster, detect the skill family, write the state file and the worker contract, set auto-compact, rename tabs, tell the user | `references/setup.md` |
 | `status` | Read the state file (and `plans/handoffs/session-handoff.md` if newer), `run-current`, `worker-list`, the roster; print Run, pane, active and settled dispatches, who owes a decision. Restores the role after compaction | `references/setup.md` |
 | `off` | Ask about reclaimable and idle opened terminals, never abandon active Dispatches without the user's word, no `reset`, delete the state file | `references/setup.md` |
 
