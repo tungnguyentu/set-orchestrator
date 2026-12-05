@@ -345,6 +345,10 @@ case "$1 $2" in
       mkdir -p "$(dirname "$FAKE_HANDOFF_FILE")"; echo handoff > "$FAKE_HANDOFF_FILE"
     fi
     echo '{"ok":true,"result":{}}' ;;
+  "terminal show")
+    # FAKE_ORCA_PANE: the worktree Orca reports for the terminal (none: no path, the check is skipped)
+    if [ -n "${FAKE_ORCA_PANE:-}" ]; then printf '{"ok":true,"result":{"terminal":{"worktreePath":"%s"}}}\\n' "$FAKE_ORCA_PANE"
+    else echo '{"ok":true,"result":{}}'; fi ;;
   *) echo '{"ok":true,"result":{}}' ;;
 esac
 """
@@ -375,7 +379,8 @@ class DispatchBase(Repo):
         return sh(["bash", os.path.join(SCRIPTS, "dispatch.sh"), "--from", "term_self", "--orca", self.orca,
                    "--to", "term_w1", "--title", "fix app", "--spec-file", self.spec, "--goal", "fix it",
                    "--change", "edit a", "--ownership", "src/app.py", "--acceptance", "true",
-                   "--protected", "tests/", *extra], self.repo, self.env)
+                   "--protected", "tests/", *(() if "--tier" in extra else ("--tier", "standard")), *extra],
+                  self.repo, self.env)
 
     def settle(self):
         return sh(["bash", os.path.join(SCRIPTS, "settle.sh"), "--from", "term_self", "--task", "task_fake01",
@@ -400,7 +405,7 @@ class TestDispatchSettle(DispatchBase):
         self.assertIn("Done-when missing", r.stderr)
 
     def test_dispatch_then_settle_and_tamper(self):
-        self.write_spec(2)
+        self.write_spec(3)
         r = self.dispatch()
         self.assertEqual(r.returncode, 0, r.stderr)
         out = json.loads(r.stdout.strip().splitlines()[-1])
@@ -428,7 +433,7 @@ class TestDispatchSettle(DispatchBase):
         self.assertEqual(log.count("terminal send") + 1, rd(self.log).count("terminal send"))
         # worker finishes honestly
         cl = e["checklist"]
-        for i in ("1", "2"):
+        for i in ("1", "2", "3"):
             m = sh([PY, os.path.join(SCRIPTS, "mark-item.py"), "--checklist", cl, "--id", i, "--evidence", "src/app.py:1"], self.repo)
             self.assertEqual(m.returncode, 0, m.stderr)
         s = self.settle()
@@ -446,7 +451,7 @@ class TestDispatchSettle(DispatchBase):
         self.assertEqual(self.entry()["verify"]["specIntegrity"], "failed")
 
     def test_settle_without_gate_hash_fails(self):
-        self.write_spec(2)
+        self.write_spec(3)
         self.assertEqual(self.dispatch().returncode, 0)
         st = rj(self.state)
         del st["dispatches"][0]["gate_hash"]
@@ -456,11 +461,11 @@ class TestDispatchSettle(DispatchBase):
         self.assertIn("gate_hash", s.stdout)
 
     def test_settle_fails_when_snapshot_tampered(self):
-        self.write_spec(2)
+        self.write_spec(3)
         r = self.dispatch()
         self.assertEqual(r.returncode, 0, r.stderr)
         e = self.entry()
-        for i in ("1", "2"):
+        for i in ("1", "2", "3"):
             sh([PY, os.path.join(SCRIPTS, "mark-item.py"), "--checklist", e["checklist"], "--id", i, "--evidence", "src/app.py:1"], self.repo)
         gdir = os.path.join(self.state_dir, "gate", e["gate_hash"])
         os.chmod(gdir, 0o755)

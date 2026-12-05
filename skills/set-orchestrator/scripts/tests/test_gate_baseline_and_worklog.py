@@ -417,6 +417,24 @@ class TestScopeCheck(GuardBase):
         self.assertIn("- src/other.py", text)
         self.assertNotIn("notes.txt", text)
 
+    def test_settle_fails_on_files_outside_ownership_until_accepted(self):
+        task = self.start()
+        wr(os.path.join(self.repo, "src", "app.py"), "a = 2\n")
+        wr(os.path.join(self.repo, "src", "other.py"), "x = 1\n")
+        self.git("add", "src/app.py", "src/other.py")
+        self.git("commit", "-qm", "change")
+        r = self.finish(task)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("outside Ownership: src/other.py", r.stdout)
+        e = next(d for d in rj(self.state)["dispatches"] if d["task_id"] == task)
+        self.assertEqual((e["status"], e["verify"]["scope_outside"]), ("verify_failed", ["src/other.py"]))
+        r = sh(["bash", os.path.join(SCRIPTS, "settle.sh"), "--from", "term_self", "--task", task, "--orca", self.orca,
+                "--no-report", "--accept-scope", "other.py is the helper the spec asked for"], self.repo, self.env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        e = next(d for d in rj(self.state)["dispatches"] if d["task_id"] == task)
+        self.assertEqual((e["status"], e["verify"]["scope_accepted"]),
+                         ("settled", "other.py is the helper the spec asked for"))
+
     def test_files_a_person_must_look_at_are_listed(self):
         task = self.start()
         for rel in ("migrations/0007_add.py", "db/fix.sql", "Dockerfile", ".github/workflows/ci.yml", "src/app.py"):

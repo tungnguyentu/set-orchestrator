@@ -33,6 +33,10 @@
   orch_state.py planner STATE                    print "handle<TAB>title<TAB>locked|open" of the planner (the worker marked planner, else the first Codex
                                                  worker that is not the evaluator); nothing when there is none.
                                                  "locked": it takes only plan- Tasks (dispatch.sh exit 9)
+  orch_state.py overlap STATE --own "<Ownership>" [--protected P]... [--task TASK]
+                                                 print one line per open dispatch of another Task whose
+                                                 Ownership or Protected paths meet these; nothing when none
+  orch_state.py note-autocompact STATE HANDLE    add HANDLE (or "self: user") to autocompact[] once
   orch_state.py extract-id KIND < orca.json     print result.<KIND>.id (KIND = task | dispatch)
   orch_state.py parse-done-when SPEC_FILE        print the numbered Done-when items, one per line
   orch_state.py gate-snapshot STATE SCRIPTS_DIR [--accept-gate-change]
@@ -45,7 +49,7 @@ The state file is ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/<self>.json (
 worktree, so workers do not write it). Updates take an exclusive lock and replace atomically,
 so parallel dispatch.sh calls in one wave do not lose entries.
 """
-import datetime, hashlib, json, os, re, shutil, sys, time
+import datetime, hashlib, json, os, re, shutil, sys, time, fnmatch
 
 try:
     import fcntl
@@ -135,6 +139,38 @@ def planner(state):
         if r.get("role") == "planner" or (kind.startswith("codex") and r.get("role") != "evaluator"):
             return r, any(o is not r and o.get("role") != "evaluator" for o in roster)
     return None, False
+
+
+def path_tokens(text):
+    """Paths in an Ownership or Protected value: separated by commas or spaces, without a trailing slash."""
+    return [p.strip().rstrip("/") for p in re.split(r"[,\s]+", str(text or "")) if p.strip().rstrip("/")]
+
+
+def paths_meet(a, b):
+    """True when one path is the other, lies under it, or one of them is a glob that matches the other."""
+    if a == b or a.startswith(b + "/") or b.startswith(a + "/"):
+        return True
+    return fnmatch.fnmatch(a, b) or fnmatch.fnmatch(b, a)
+
+
+def overlaps(state, task_id, own, protected):
+    """Open dispatches of other Tasks whose Ownership or Protected paths meet this Task's.
+
+    Pairs checked: our Ownership with their Ownership and their Protected paths, and our Protected
+    paths with their Ownership. Two Tasks that only protect the same path do not conflict.
+    """
+    mine_own, mine_prot = path_tokens(own), [p for x in protected for p in path_tokens(x)]
+    out = []
+    for d in state.get("dispatches") or []:
+        if not isinstance(d, dict) or d.get("status") not in OPEN_STATUSES or d.get("task_id") == task_id:
+            continue
+        their_own = path_tokens(d.get("ownership"))
+        their_prot = [p for x in d.get("protected") or [] for p in path_tokens(x)]
+        hits = sorted({f"{a} / {b}" for a in mine_own for b in their_own + their_prot if paths_meet(a, b)}
+                      | {f"{a} / {b}" for a in mine_prot for b in their_own if paths_meet(a, b)})
+        if hits:
+            out.append(f"{d.get('task_id')} on {d.get('base_title') or d.get('terminal')}: {', '.join(hits[:4])}")
+    return out
 
 
 def accept_frontier(path, task_id, quote):
@@ -270,7 +306,7 @@ def roster_set(path, handle, model=None, effort=None, role=None):
 # settle.sh / verify-checklist.py from that copy, and at every settle compares (a) the copy with
 # its own hash and (b) the skill directory with the copy. Any difference fails the Task.
 GATE_FILES = ("verify-checklist.py", "checklist_spec.py", "orch_state.py", "settle.sh", "dispatch.sh",
-              "orca-done.sh", "mark-item.py", "write-report.py", "init-checklist.py")
+              "orca-done.sh", "mark-item.py", "write-report.py", "init-checklist.py", "scope-check.py", "worklog.py")
 
 
 def file_sha(path):
@@ -457,6 +493,20 @@ def main(argv):
         r, locked = planner(load(argv[2]))
         if r:
             print(f"{r['handle']}\t{r.get('title') or r['handle']}\t{'locked' if locked else 'open'}")
+        return 0
+    if cmd == "note-autocompact":
+        def add(state):
+            seen = state.setdefault("autocompact", [])
+            if argv[3] not in seen:
+                seen.append(argv[3])
+        locked_update(argv[2], add)
+        return 0
+    if cmd == "overlap":
+        own = argv[argv.index("--own") + 1] if "--own" in argv[:-1] else ""
+        prot = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--protected"]
+        task = argv[argv.index("--task") + 1] if "--task" in argv[:-1] else ""
+        for line in overlaps(load(argv[2]), task, own, prot):
+            print(line)
         return 0
     if cmd == "accept-frontier":
         i = argv.index("--quote") if "--quote" in argv else -1

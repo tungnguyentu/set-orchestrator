@@ -4,7 +4,7 @@
 # Usage:
 #   settle.sh --task <task id> [--from <self handle> | --state <state file>] [--rename-back]
 #             [--allow-protected <path>]... [--no-acceptance] [--no-report] [--orca <exe>]
-#             [--allow-gate-change]
+#             [--allow-gate-change] [--accept-scope "<reason>"]
 #
 # Reads dispatches[] entry <task id> from ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/<self>.json,
 # runs verify-checklist.py --checklist <entry.checklist> --expect-spec-hash <entry.spec_hash>
@@ -18,15 +18,18 @@
 # still matches its hash and that the skill dir's gate scripts (which the worker's orca-done.sh
 # ran) equal the copy; either difference fails the Task (--allow-gate-change turns the second
 # into a warning when you changed the skill yourself). A missing gate_hash is a failure.
-# Exit: verify-checklist's exit code (0 pass, 2 fail); 2 also for bad input.
-# Not done here: reading the diff against Ownership, the performance checklist and skill use
+# Scope: after a passed gate it runs scope-check.py (frozen with the gate). Committed files outside the
+# Task's Ownership fail the Task (errors "scope: ...") until you judged each one and rerun with
+# --accept-scope "<reason>", which is stored as verify.scope_accepted. No data for the check: a warning.
+# Exit: verify-checklist's exit code (0 pass, 2 fail); 2 also for bad input and for files outside Ownership.
+# Not done here: the performance checklist and skill use
 # (SKILL.md loop step 5) and the reuse/retain/release accounting (step 6).
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ST="$HERE/orch_state.py"
 TASK=""; SELF="${ORCA_TERMINAL_HANDLE:-${ORCA_AGENT_SESSION_ID:+orca_session_id:$ORCA_AGENT_SESSION_ID}}"; STATE=""; RENAME=0; ACCEPT=1; REPORT_REQ=1; ORCA="${ORCA_CLI_COMMAND:-orca}"
-ALLOW=(); ALLOW_GATE=()
+ALLOW=(); ALLOW_GATE=(); SCOPE_OK=""; SCOPE_GIVEN=0
 ORIG_ARGS=("$@")
 die() { echo "settle.sh: $*" >&2; exit 2; }
 while [ $# -gt 0 ]; do
@@ -40,11 +43,13 @@ while [ $# -gt 0 ]; do
     --no-report) REPORT_REQ=0; shift ;;
     --orca) ORCA="${2:-}"; shift 2 ;;
     --allow-gate-change) ALLOW_GATE=(--allow-gate-change); shift ;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    --accept-scope) SCOPE_OK="${2:-}"; SCOPE_GIVEN=1; shift 2 ;;
+    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
 done
 [ -n "$TASK" ] || die "--task is required"
+[ "$SCOPE_GIVEN" = 0 ] || [ -n "$SCOPE_OK" ] || die "--accept-scope needs a non-empty reason"
 if [ -z "$STATE" ]; then
   [ -n "$SELF" ] || die "--from <self handle> or --state is required outside an Orca terminal"
   STATE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/${SELF//:/_}.json"  # chat addresses contain ":"
@@ -85,10 +90,30 @@ else
   OUT="$(python3 "$HERE/verify-checklist.py" "${args[@]}" --expect-spec-hash "$HASH")"; RC=$?
 fi
 
+SCOPE_JSON='null'
+if [ "$RC" = 0 ]; then
+  if SCOPE_JSON="$(python3 "$HERE/scope-check.py" --task "$TASK" --state "$STATE" --json 2>/dev/null)" && [ -n "$SCOPE_JSON" ]; then
+    N_OUT="$(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1]).get("outside") or []))' "$SCOPE_JSON" 2>/dev/null || echo 0)"
+    if [ "$N_OUT" != 0 ] && [ -z "$SCOPE_OK" ]; then
+      OUT="$(python3 -c 'import json,sys
+v = json.loads(sys.argv[1].strip().splitlines()[-1]); s = json.loads(sys.argv[2])
+files = ", ".join(f["path"] for f in s["outside"][:10])
+v["ok"] = False
+v.setdefault("errors", []).append(f"scope: {len(s["outside"])} committed file(s) outside Ownership: {files}. Judge each one; revert it, or rerun settle.sh with --accept-scope \"<reason>\"")
+print(json.dumps(v))' "$OUT" "$SCOPE_JSON")"
+      RC=2
+      echo "settle.sh: FAIL - $N_OUT committed file(s) outside the Task's Ownership" >&2
+    fi
+  else
+    SCOPE_JSON='null'
+    echo "settle.sh: WARNING scope not checked (scope-check.py had no data for $TASK)" >&2
+  fi
+fi
+
 STATUS="settled"; [ "$RC" = 0 ] || STATUS="verify_failed"
-ORCH_HERE="$HERE" python3 - "$STATE" "$TASK" "$STATUS" "$OUT" "$GATE_JSON" <<'PY' || echo "settle.sh: WARNING could not update state" >&2
+ORCH_HERE="$HERE" python3 - "$STATE" "$TASK" "$STATUS" "$OUT" "$GATE_JSON" "$SCOPE_JSON" "$SCOPE_OK" <<'PY' || echo "settle.sh: WARNING could not update state" >&2
 import json, sys, time, os
-state, task, status, out, gate = sys.argv[1:6]
+state, task, status, out, gate, scope, scope_ok = sys.argv[1:8]
 try:
     v = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
 except Exception:
@@ -100,6 +125,14 @@ try:
     g = json.loads(gate)
 except Exception:
     g = None
+try:
+    sc = json.loads(scope)
+except Exception:
+    sc = None
+if isinstance(sc, dict):
+    patch["verify"]["scope_outside"] = [f.get("path") for f in sc.get("outside") or []]
+    if scope_ok and sc.get("outside"):
+        patch["verify"]["scope_accepted"] = scope_ok
 if isinstance(g, dict):
     patch["verify"]["gate"] = {k: g.get(k) for k in ("ok", "hash", "errors", "warnings")}
 sys.path.insert(0, os.environ["ORCH_HERE"])

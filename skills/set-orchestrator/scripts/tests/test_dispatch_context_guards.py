@@ -26,7 +26,7 @@ def seed_entry(task, terminal, status, started=OLD):
 class GuardBase(base.DispatchBase):
     def setUp(self):
         super().setUp()
-        self.write_spec(2)
+        self.write_spec(3)
         st = rj(self.state)
         st["roster"] = [
             {"handle": "term_w1", "agent": "claude", "title": "claude-1", "model": "sonnet", "effort": "medium"},
@@ -39,7 +39,8 @@ class GuardBase(base.DispatchBase):
         return sh(["bash", os.path.join(SCRIPTS, "dispatch.sh"), "--from", "term_self", "--orca", self.orca,
                    "--to", handle, "--title", "fix app", "--spec-file", self.spec, "--goal", "fix it",
                    "--change", "edit a", "--ownership", "src/app.py", "--acceptance", "true",
-                   "--protected", "tests/", *extra], self.repo, {**self.env, **(env or {})})
+                   "--protected", "tests/", *(() if "--tier" in extra else ("--tier", "standard")), *extra],
+                  self.repo, {**self.env, **(env or {})})
 
     def seed(self, *entries):
         st = rj(self.state)
@@ -60,7 +61,7 @@ class GuardBase(base.DispatchBase):
 
     def finish(self, task):
         cl = next(d for d in rj(self.state)["dispatches"] if d["task_id"] == task)["checklist"]
-        for i in ("1", "2"):
+        for i in ("1", "2", "3"):
             sh([PY, os.path.join(SCRIPTS, "mark-item.py"), "--checklist", cl, "--id", i, "--evidence", "src/app.py:1"],
                self.repo)
         return sh(["bash", os.path.join(SCRIPTS, "settle.sh"), "--from", "term_self", "--task", task,
