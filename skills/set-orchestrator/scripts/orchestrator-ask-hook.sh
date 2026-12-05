@@ -130,7 +130,7 @@ if event == "UserPromptSubmit":
               "do not write the analysis or the plan yourself: dispatch it to the planner as a Task titled "
               "plan-<title> (coordinator-loop.md, \"Roles: planner and evaluator\"). Give it the user's words and "
               "what you already found; read its file, correct it against the user's words, then show it."
-              + (" It takes only plan- and verify- Tasks (dispatch.sh exit 9): send implement Tasks to the other workers."
+              + (" It takes only plan- Tasks (dispatch.sh exit 9): send implement Tasks to the other workers."
                  if locked else ""))
     try:
         sys.path.insert(0, here)

@@ -17,11 +17,12 @@ launch command the user wants for each agent type.
 
 The file is ${ORCH_LAUNCH_FILE:-$HOME/.config/set-orchestrator/launch.json}: per machine, outside
 every repository. Its optional "roles" object picks the agent type opened for a missing evaluator or
-generator ({"evaluator": "codex", "generator": "claude"}); the planner is always Codex.
+generator ({"evaluator": "agy", "generator": "claude"}; never codex); the planner is always Codex.
 
 Rules (the user's decisions): the planner is the first Codex worker that is not the evaluator; the
-evaluator is the worker marked in the state file, else a second Codex worker, else a worker that is
-neither Codex nor Claude, else the last Claude worker when two or more are open; every other worker
+evaluator is the worker marked in the state file, else a worker that is neither Codex nor Claude
+(Antigravity, which runs Gemini, OpenCode, Grok, Pi), else the last Claude worker when two or more are
+open, and never a Codex worker, because the user's Codex usage is limited and Codex only plans; every other worker
 is a generator, and a Run needs at least one.
 """
 import json
@@ -30,7 +31,7 @@ import re
 import subprocess
 import sys
 
-OPEN_DEFAULT = {"planner": "codex", "evaluator": "codex", "generator": "claude"}
+OPEN_DEFAULT = {"planner": "codex", "evaluator": "agy", "generator": "claude"}
 AGENTS = ("claude", "codex", "grok", "agy", "pi", "opencode")
 
 
@@ -59,10 +60,9 @@ def plan(rows, state, launch):
     evaluator = next((w for w in workers if w["handle"] in marked), None)
     set_evaluator = None
     if evaluator is None:
-        codex = [w for w in workers if kind(w).startswith("codex")]
         other = [w for w in workers if not kind(w).startswith(("codex", "claude"))]
         claude = [w for w in workers if kind(w).startswith("claude")]
-        evaluator = codex[1] if len(codex) > 1 else other[0] if other else claude[-1] if len(claude) > 1 else None
+        evaluator = other[0] if other else claude[-1] if len(claude) > 1 else None
         set_evaluator = evaluator["handle"] if evaluator else None
     planner = next((w for w in workers if kind(w).startswith("codex") and w is not evaluator), None)
     generators = [w for w in workers if w is not planner and w is not evaluator]
@@ -70,7 +70,7 @@ def plan(rows, state, launch):
                if not got]
     agent_for = dict(OPEN_DEFAULT)
     for role, agent in (launch.get("roles") or {}).items():
-        if role in ("evaluator", "generator") and agent in AGENTS:
+        if role in ("evaluator", "generator") and agent in AGENTS and agent != "codex":
             agent_for[role] = agent
     to_open = [{"role": role, "agent": agent_for[role]} for role in missing]
     counts = {}

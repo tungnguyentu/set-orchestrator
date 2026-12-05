@@ -32,7 +32,7 @@
   orch_state.py role-workers STATE ROLE          print "title (model)" of each roster worker whose role is ROLE
   orch_state.py planner STATE                    print "handle<TAB>title<TAB>locked|open" of the planner (the first Codex
                                                  worker that is not the evaluator); nothing when there is none.
-                                                 "locked": it takes only plan- and verify- Tasks (dispatch.sh exit 9)
+                                                 "locked": it takes only plan- Tasks (dispatch.sh exit 9)
   orch_state.py extract-id KIND < orca.json     print result.<KIND>.id (KIND = task | dispatch)
   orch_state.py parse-done-when SPEC_FILE        print the numbered Done-when items, one per line
   orch_state.py gate-snapshot STATE SCRIPTS_DIR [--accept-gate-change]

@@ -178,15 +178,17 @@ class TestRoleGuard(TierBase):
         self.assertEqual(self.to("term_w4", "--title", "Plan-import flow").returncode, 0)
         self.assertNotIn("role_override", self.entry())
 
-    def test_planner_takes_a_verify_task_without_an_evaluator(self):
-        self.assertEqual(self.to("term_w4", "--title", "verify-fix app").returncode, 0)
-        self.assertNotIn("role_override", self.entry())
+    def test_planner_never_verifies(self):
+        r = self.to("term_w4", "--title", "verify-fix app")
+        self.assertEqual(r.returncode, 9, r.stderr)
+        self.assertIn("is the planner", r.stderr)
+        self.created_nothing()
 
     def test_planner_does_not_verify_while_an_evaluator_exists(self):
         self.set_role("term_w2", "evaluator")
         r = self.to("term_w4", "--title", "verify-fix app")
         self.assertEqual(r.returncode, 9, r.stderr)
-        self.assertIn("claude-2", r.stderr)
+        self.assertIn("is the planner", r.stderr)
 
     def test_planner_override_is_recorded(self):
         r = self.to("term_w4", "--role-override", "the user sent this one to Codex")

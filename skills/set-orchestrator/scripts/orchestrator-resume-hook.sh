@@ -57,7 +57,7 @@ try:
             model = "/".join(x for x in (short(r.get("model"), 30), short(r.get("effort"), 12))
                              if x and x != "unknown") or "model unknown"
             role = ("evaluator: verify Tasks only" if r.get("role") == "evaluator" else
-                    ("planner: analysis and plans go to it" + (", plan- and verify- Tasks only" if locked else ""))
+                    ("planner: analysis and plans go to it" + (", plan- Tasks only" if locked else ""))
                     if planner is not None and r.get("handle") == planner.get("handle") else "")
             lines.append(f"- {short(r.get('title'), 30) or '?'} ({short(r.get('agent'), 20) or '?'}, {model}): "
                          f"{short(r.get('handle'))}" + (f" [{role}]" if role else ""))

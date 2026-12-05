@@ -55,7 +55,7 @@
 # 9 role mismatch (nothing created): a roster worker with role "evaluator" (orch_state.py roster-set --role evaluator)
 # takes only Tasks whose title starts with "verify-", and while the roster has an evaluator a "verify-" Task goes
 # to one. The planner (orch_state.py planner: the first Codex worker that is not the evaluator) takes only Tasks whose
-# title starts with "plan-" or "verify-", as long as another worker that is not the evaluator can build.
+# title starts with "plan-", as long as another worker that is not the evaluator can build.
 # --role-override "<reason>" lets a mismatch through and stores role_override. No evaluator and no planner: no check.
 set -uo pipefail
 
@@ -214,8 +214,8 @@ W_ROLE="$(python3 "$ST" worker-info "$STATE" "$TO" role 2>/dev/null || true)"
 EVALUATORS="$(python3 "$ST" role-workers "$STATE" evaluator 2>/dev/null | paste -sd ',' - | sed 's/,/, /g')"
 IS_VERIFY=0; case "$(printf '%s' "$TITLE" | tr '[:upper:]' '[:lower:]')" in verify-*) IS_VERIFY=1 ;; esac
 ROLE_MSG=""
-if [ -n "$PLANNER" ] && [ "${PLANNER%%$'\t'*}" = "$TO" ] && [ "${PLANNER##*$'\t'}" = locked ] && [ "$IS_PLAN" = 0 ] && [ "$IS_VERIFY" = 0 ]; then
-  ROLE_MSG="worker $AGENT_TITLE is the planner (the Codex worker of this roster) and takes only Tasks titled plan-<title> or verify-<title> (got '$TITLE')"
+if [ -n "$PLANNER" ] && [ "${PLANNER%%$'\t'*}" = "$TO" ] && [ "${PLANNER##*$'\t'}" = locked ] && [ "$IS_PLAN" = 0 ]; then
+  ROLE_MSG="worker $AGENT_TITLE is the planner (the Codex worker of this roster) and takes only Tasks titled plan-<title> (got '$TITLE')"
 elif [ "$W_ROLE" = evaluator ] && [ "$IS_VERIFY" = 0 ]; then
   ROLE_MSG="worker $AGENT_TITLE is the evaluator and takes only Tasks titled verify-<title> (got '$TITLE')"
 elif [ "$W_ROLE" != evaluator ] && [ "$IS_VERIFY" = 1 ] && [ -n "$EVALUATORS" ]; then
