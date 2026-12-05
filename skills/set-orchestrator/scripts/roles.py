@@ -13,17 +13,21 @@ launch command the user wants for each agent type.
                                        `codex --yolo`; a shell alias is stored expanded, because a
                                        new terminal does not always load aliases. COMMAND `default`
                                        means the command built into open-agents.sh.
+  roles.py role-set ROLE AGENT         the user picks the agent type of a role (planner, evaluator or
+                                       generator); it is kept for this machine. Prints the roles.
   roles.py launch-list                 print the saved commands as JSON
 
 The file is ${ORCH_LAUNCH_FILE:-$HOME/.config/set-orchestrator/launch.json}: per machine, outside
-every repository. Its optional "roles" object picks the agent type opened for a missing evaluator or
-generator ({"evaluator": "agy", "generator": "claude"}; never codex); the planner is always Codex.
+every repository. It holds "commands" (launch-set) and "roles" (role-set).
 
-Rules (the user's decisions): the planner is the first Codex worker that is not the evaluator; the
-evaluator is the worker marked in the state file, else a worker that is neither Codex nor Claude
-(Antigravity, which runs Gemini, OpenCode, Grok, Pi), else the last Claude worker when two or more are
-open, and never a Codex worker, because the user's Codex usage is limited and Codex only plans; every other worker
-is a generator, and a Run needs at least one.
+Rules. The roles have a default agent type: planner codex, evaluator agy (Antigravity, the user's
+Gemini), generator claude; the user changes one with role-set and the choice is remembered. A worker
+marked in the state file keeps its role. Else the planner is the first worker of the planner's agent
+type; the evaluator is the first other worker of the evaluator's agent type, else a worker that is
+neither Codex nor Claude, else the last Claude worker when two or more are free; every other worker
+is a generator, and a Run needs at least one. `planner`, `evaluator` and `generators` in the plan
+are rows of the pane; set_planner and set_evaluator are the handles to mark with
+`orch_state.py roster-set <state> <handle> --role planner|evaluator`.
 """
 import json
 import os
@@ -48,30 +52,52 @@ def load_launch():
         return {}
 
 
+def save_launch(d):
+    os.makedirs(os.path.dirname(launch_file()), exist_ok=True)
+    tmp = launch_file() + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, launch_file())
+
+
 def kind(row):
     return str(row.get("agent") or "").lower()
+
+
+def roles_of(launch):
+    """Agent type per role: the defaults, changed by what the user saved with role-set."""
+    agent_for = dict(OPEN_DEFAULT)
+    for role, agent in (launch.get("roles") or {}).items():
+        if role in agent_for and agent in AGENTS:
+            agent_for[role] = agent
+    return agent_for
+
+
+def is_type(row, agent):
+    return kind(row).startswith("antigravity" if agent == "agy" else agent)
 
 
 def plan(rows, state, launch):
     workers = [r for r in rows if isinstance(r, dict) and r.get("handle") and r.get("agent")
                and r.get("samePane", True) and r.get("connected", True) and not r.get("self")]
-    marked = {r.get("handle") for r in (state.get("roster") or [])
-              if isinstance(r, dict) and r.get("role") == "evaluator"}
-    evaluator = next((w for w in workers if w["handle"] in marked), None)
-    set_evaluator = None
+    agent_for = roles_of(launch)
+    marks = {r.get("handle"): r.get("role") for r in (state.get("roster") or []) if isinstance(r, dict)}
+    evaluator = next((w for w in workers if marks.get(w["handle"]) == "evaluator"), None)
+    planner = next((w for w in workers if marks.get(w["handle"]) == "planner"), None)
+    set_planner = set_evaluator = None
+    if planner is None:
+        planner = next((w for w in workers if is_type(w, agent_for["planner"]) and w is not evaluator), None)
+        set_planner = planner["handle"] if planner else None
     if evaluator is None:
-        other = [w for w in workers if not kind(w).startswith(("codex", "claude"))]
-        claude = [w for w in workers if kind(w).startswith("claude")]
-        evaluator = other[0] if other else claude[-1] if len(claude) > 1 else None
+        free = [w for w in workers if w is not planner]
+        own = [w for w in free if is_type(w, agent_for["evaluator"])]
+        other = [w for w in free if not kind(w).startswith(("codex", "claude"))]
+        claude = [w for w in free if kind(w).startswith("claude")]
+        evaluator = own[0] if own else other[0] if other else claude[-1] if len(claude) > 1 else None
         set_evaluator = evaluator["handle"] if evaluator else None
-    planner = next((w for w in workers if kind(w).startswith("codex") and w is not evaluator), None)
     generators = [w for w in workers if w is not planner and w is not evaluator]
     missing = [role for role, got in (("planner", planner), ("evaluator", evaluator), ("generator", generators))
                if not got]
-    agent_for = dict(OPEN_DEFAULT)
-    for role, agent in (launch.get("roles") or {}).items():
-        if role in ("evaluator", "generator") and agent in AGENTS and agent != "codex":
-            agent_for[role] = agent
     to_open = [{"role": role, "agent": agent_for[role]} for role in missing]
     counts = {}
     for o in to_open:
@@ -82,7 +108,7 @@ def plan(rows, state, launch):
         return {"handle": w["handle"], "agent": w["agent"], "title": w.get("title") or ""} if w else None
 
     return {"planner": slim(planner), "evaluator": slim(evaluator), "generators": [slim(w) for w in generators],
-            "set_evaluator": set_evaluator, "missing": missing, "open": to_open,
+            "set_planner": set_planner, "set_evaluator": set_evaluator, "roles": agent_for, "missing": missing, "open": to_open,
             "open_spec": ",".join(a if n == 1 else f"{a}:{n}" for a, n in counts.items()),
             "need_command": [a for a in counts if a not in commands]}
 
@@ -127,6 +153,17 @@ def main(argv):
                 state = json.load(f) or {}
         print(json.dumps(plan(rows, state, load_launch()), ensure_ascii=False))
         return 0
+    if cmd == "role-set" and len(argv) == 4:
+        role, agent = argv[2], argv[3]
+        if role not in OPEN_DEFAULT or agent not in AGENTS:
+            print(f"role-set: role is one of {', '.join(OPEN_DEFAULT)} and agent one of {', '.join(AGENTS)}",
+                  file=sys.stderr)
+            return 2
+        d = load_launch()
+        d.setdefault("roles", {})[role] = agent
+        save_launch(d)
+        print(json.dumps(roles_of(d)))
+        return 0
     if cmd == "launch-list":
         print(json.dumps(load_launch(), ensure_ascii=False, indent=1))
         return 0
@@ -141,11 +178,7 @@ def main(argv):
         d = load_launch()
         command = "" if typed == "default" else expand_alias(typed)
         d.setdefault("commands", {})[agent] = {"command": command, "as_typed": typed}
-        os.makedirs(os.path.dirname(launch_file()), exist_ok=True)
-        tmp = launch_file() + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(d, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, launch_file())
+        save_launch(d)
         print(command or "default")
         return 0
     print(__doc__, file=sys.stderr)

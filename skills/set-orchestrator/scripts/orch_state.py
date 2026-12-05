@@ -26,11 +26,11 @@
                                                  context_resets time (all when none), failed sends not counted
   orch_state.py context-reset STATE HANDLE [--handoff PATH]
                                                  record context_resets[HANDLE] = {at, handoff}
-  orch_state.py roster-set STATE HANDLE [--model M [--effort E]] [--role evaluator|worker]
+  orch_state.py roster-set STATE HANDLE [--model M [--effort E]] [--role evaluator|planner|worker]
                                                  write the worker's new model (and effort) or its role into its
                                                  roster[] entry; an evaluator takes verify-* Tasks only
   orch_state.py role-workers STATE ROLE          print "title (model)" of each roster worker whose role is ROLE
-  orch_state.py planner STATE                    print "handle<TAB>title<TAB>locked|open" of the planner (the first Codex
+  orch_state.py planner STATE                    print "handle<TAB>title<TAB>locked|open" of the planner (the worker marked planner, else the first Codex
                                                  worker that is not the evaluator); nothing when there is none.
                                                  "locked": it takes only plan- Tasks (dispatch.sh exit 9)
   orch_state.py extract-id KIND < orca.json     print result.<KIND>.id (KIND = task | dispatch)
@@ -122,15 +122,17 @@ def roster_entry(state, handle):
 
 
 def planner(state):
-    """(entry, locked) of the planner: the first Codex worker of the roster that is not the evaluator.
+    """(entry, locked) of the planner: the worker marked role "planner", else the first Codex worker of
+    the roster that is not the evaluator (Runs that were started before the mark existed).
 
     locked is False when no other worker could build (every other worker is the evaluator, or there
     is none): then the planner also takes implement Tasks. (None, False) when the roster has no such worker.
     """
     roster = [r for r in state.get("roster") or [] if isinstance(r, dict) and r.get("handle")]
-    for r in roster:
+    marked = [r for r in roster if r.get("role") == "planner"]
+    for r in marked[:1] or roster:
         kind = str(r.get("agent") or r.get("title") or "").lower()
-        if kind.startswith("codex") and r.get("role") != "evaluator":
+        if r.get("role") == "planner" or (kind.startswith("codex") and r.get("role") != "evaluator"):
             return r, any(o is not r and o.get("role") != "evaluator" for o in roster)
     return None, False
 
@@ -248,7 +250,11 @@ def roster_set(path, handle, model=None, effort=None, role=None):
                 r["model"] = model
             if effort:
                 r["effort"] = effort
-            if role == "evaluator":
+            if role == "planner":  # one planner per Run
+                for o in state.get("roster") or []:
+                    if isinstance(o, dict) and o.get("role") == "planner":
+                        o.pop("role", None)
+            if role in ("evaluator", "planner"):
                 r["role"] = role
             elif role == "worker":
                 r.pop("role", None)
@@ -503,8 +509,8 @@ def main(argv):
         if not opts["--model"] and not opts["--role"]:
             print("roster-set: --model or --role is required", file=sys.stderr)
             return 2
-        if opts["--role"] not in ("", "evaluator", "worker"):
-            print(f"roster-set: --role must be evaluator or worker (got '{opts['--role']}')", file=sys.stderr)
+        if opts["--role"] not in ("", "evaluator", "planner", "worker"):
+            print(f"roster-set: --role must be evaluator, planner or worker (got '{opts['--role']}')", file=sys.stderr)
             return 2
         if not roster_set(argv[2], argv[3], opts["--model"], opts["--effort"], opts["--role"]):
             print(f"roster-set: no roster entry for {argv[3]}", file=sys.stderr)

@@ -215,7 +215,7 @@ EVALUATORS="$(python3 "$ST" role-workers "$STATE" evaluator 2>/dev/null | paste 
 IS_VERIFY=0; case "$(printf '%s' "$TITLE" | tr '[:upper:]' '[:lower:]')" in verify-*) IS_VERIFY=1 ;; esac
 ROLE_MSG=""
 if [ -n "$PLANNER" ] && [ "${PLANNER%%$'\t'*}" = "$TO" ] && [ "${PLANNER##*$'\t'}" = locked ] && [ "$IS_PLAN" = 0 ]; then
-  ROLE_MSG="worker $AGENT_TITLE is the planner (the Codex worker of this roster) and takes only Tasks titled plan-<title> (got '$TITLE')"
+  ROLE_MSG="worker $AGENT_TITLE is the planner and takes only Tasks titled plan-<title> (got '$TITLE')"
 elif [ "$W_ROLE" = evaluator ] && [ "$IS_VERIFY" = 0 ]; then
   ROLE_MSG="worker $AGENT_TITLE is the evaluator and takes only Tasks titled verify-<title> (got '$TITLE')"
 elif [ "$W_ROLE" != evaluator ] && [ "$IS_VERIFY" = 1 ] && [ -n "$EVALUATORS" ]; then

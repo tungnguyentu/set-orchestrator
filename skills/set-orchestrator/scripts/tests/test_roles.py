@@ -57,7 +57,8 @@ class TestRolePlan(unittest.TestCase):
                      [row(1, "opencode"), row(2, "codex"), row(3, "claude")],
                      [row(1, "codex"), row(2, "codex"), row(3, "claude")], [row(1, "claude"), row(2, "claude")]):
             p = self.plan(rows)
-            roster = [dict(r, **({"role": "evaluator"} if r["handle"] == p["set_evaluator"] else {})) for r in rows]
+            roster = [dict(r, **({"role": "evaluator"} if r["handle"] == p["set_evaluator"] else
+                                 {"role": "planner"} if r["handle"] == p["set_planner"] else {})) for r in rows]
             locked, _ = orch_state.planner({"roster": roster})
             self.assertEqual(locked and locked["handle"], p["planner"] and p["planner"]["handle"], rows)
 
@@ -88,13 +89,27 @@ class TestRolePlan(unittest.TestCase):
         p = self.plan([], launch={"commands": {"codex": {"command": ""}, "claude": {"command": "x"}, "agy": {"command": "agy"}}})
         self.assertEqual(p["need_command"], [])
 
-    def test_the_user_can_pick_the_agent_of_the_evaluator_and_the_generator(self):
-        p = self.plan([row(1, "codex")], launch={"roles": {"evaluator": "opencode", "generator": "grok",
-                                                           "planner": "claude"}})
-        self.assertEqual(p["open"], [{"role": "evaluator", "agent": "opencode"}, {"role": "generator", "agent": "grok"}])
-        self.assertEqual(self.plan([])["open"][0], {"role": "planner", "agent": "codex"})
-        p = self.plan([row(1, "claude")], launch={"roles": {"evaluator": "codex"}})  # Codex only plans
-        self.assertEqual(p["open"], [{"role": "planner", "agent": "codex"}, {"role": "evaluator", "agent": "agy"}])
+    def test_the_user_picks_the_agent_of_each_role(self):
+        launch = {"roles": {"planner": "claude", "evaluator": "opencode", "generator": "grok", "boss": "pi"}}
+        p = self.plan([], launch=launch)
+        self.assertEqual(p["roles"], {"planner": "claude", "evaluator": "opencode", "generator": "grok"})
+        self.assertEqual(p["open_spec"], "claude,opencode,grok")
+        rows = [row(1, "codex"), row(2, "claude"), row(3, "opencode"), row(4, "grok")]
+        p = self.plan(rows, launch=launch)
+        self.assertEqual(summary(p), ("term_2", "term_3", ["term_1", "term_4"], ""))
+        self.assertEqual((p["set_planner"], p["set_evaluator"]), ("term_2", "term_3"))
+
+    def test_one_agent_type_for_two_roles_takes_two_workers(self):
+        launch = {"roles": {"evaluator": "codex"}}
+        self.assertEqual(self.plan([], launch=launch)["open_spec"], "codex:2,claude")
+        p = self.plan([row(1, "codex"), row(2, "codex"), row(3, "claude")], launch=launch)
+        self.assertEqual(summary(p), ("term_1", "term_2", ["term_3"], ""))
+
+    def test_a_marked_planner_is_kept(self):
+        rows = [row(1, "codex"), row(2, "antigravity"), row(3, "claude")]
+        p = self.plan(rows, {"roster": [{"handle": "term_3", "role": "planner"}]})
+        self.assertEqual(summary(p), ("term_3", "term_2", ["term_1"], ""))
+        self.assertIsNone(p["set_planner"])
 
 
 class TestLaunchCommands(unittest.TestCase):
@@ -118,6 +133,15 @@ class TestLaunchCommands(unittest.TestCase):
         p = json.loads(self.run_roles("plan", "--roster", "-", inp="[]").stdout)
         self.assertEqual((p["open_spec"], p["need_command"]), ("codex,agy,claude", ["agy"]))
         self.assertEqual(self.run_roles("launch-set", "vim", "vim").returncode, 2)
+
+    def test_role_set_is_remembered(self):
+        out = json.loads(self.run_roles("role-set", "evaluator", "opencode").stdout)
+        self.assertEqual(out, {"planner": "codex", "evaluator": "opencode", "generator": "claude"})
+        self.run_roles("launch-set", "codex", "codex --yolo")  # another write keeps the roles
+        p = json.loads(self.run_roles("plan", "--roster", "-", inp="[]").stdout)
+        self.assertEqual((p["roles"]["evaluator"], p["open_spec"]), ("opencode", "codex,opencode,claude"))
+        self.assertEqual(self.run_roles("role-set", "boss", "claude").returncode, 2)
+        self.assertEqual(self.run_roles("role-set", "planner", "vim").returncode, 2)
 
     def test_an_alias_is_stored_expanded(self):
         out = self.run_roles("launch-set", "claude", "cc2 --model opus").stdout.strip()

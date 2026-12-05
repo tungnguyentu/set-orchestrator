@@ -243,6 +243,14 @@ class TestRoleGuard(TierBase):
         self.assertNotIn("Task: ", self.brief().split("Method skills you may invoke:")[1])
         self.assertEqual(self.to("term_w2", "--tier", "heavy", "--family", "ak", "--task", "task_a").returncode, 0)
 
+    def test_a_marked_planner_replaces_the_codex_default(self):
+        self.set_role("term_w2", "planner")
+        self.assertEqual(sh([PY, ST, "planner", self.state], SCRIPTS).stdout.strip(), "term_w2\tclaude-2\tlocked")
+        self.assertEqual(self.to("term_w2").returncode, 9)
+        self.assertEqual(self.to("term_w4").returncode, 0)  # the Codex worker now builds
+        self.set_role("term_w1", "planner")  # one planner per Run
+        self.assertNotIn("role", rj(self.state)["roster"][1])
+
     def test_model_change_keeps_the_role(self):
         self.set_role("term_w2", "evaluator")
         sh([PY, ST, "roster-set", self.state, "term_w2", "--model", "sonnet"], SCRIPTS)
