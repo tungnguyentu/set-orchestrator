@@ -360,7 +360,19 @@ EOF
 # pstack skills set disable-model-invocation: Claude Code lets a worker call one only when the message it
 # received holds the command as a separate word, so the brief must carry them (plugin and plain-skill names).
 case "$FAMILY" in
-  pstack) echo "Method skills you may invoke: /pstack:poteto-mode /pstack:architect /pstack:how /pstack:why /pstack:tdd /pstack:blast-radius /pstack:interrogate /poteto-mode /architect /how /why /tdd /blast-radius /interrogate" >> "$BRIEF" ;;
+  pstack)
+    PS_NAMES="poteto-mode architect how why tdd blast-radius interrogate sharpen in-your-own-words figure-it-out statechart benchmark-checklist show-me-your-work technical-writing unslop create-verification-skill maintain-verification-skill correct"
+    PS_LINE="Method skills you may invoke:"
+    for n in $PS_NAMES; do PS_LINE="$PS_LINE /pstack:$n"; done
+    for n in $PS_NAMES; do PS_LINE="$PS_LINE /$n"; done
+    echo "$PS_LINE" >> "$BRIEF"
+    # the skills that fit this kind of Task, named in the brief so the worker does not have to remember them
+    case "$(printf '%s' "$TITLE" | tr '[:upper:]' '[:lower:]')" in
+      plan-*) echo "Plan Task: first /pstack:in-your-own-words (restate the goal), then /pstack:sharpen on the request; for a large migration /pstack:figure-it-out. Write no product code." >> "$BRIEF" ;;
+      verify-*) echo "Verify Task: /pstack:statechart when the change moves something between states (approval, payment, retry); /pstack:benchmark-checklist when a Done-when item is a measured number." >> "$BRIEF" ;;
+      docs-*) echo "Docs Task: /pstack:technical-writing, then /pstack:unslop on the text you wrote." >> "$BRIEF" ;;
+      *) case "$TIER" in heavy|frontier) echo "Long Task: keep a decision log with /pstack:show-me-your-work and name its path in your report." >> "$BRIEF" ;; esac ;;
+    esac ;;
 esac
 "$ORCA" terminal wait --terminal "$TO" --for tui-idle --timeout-ms 120000 --json >/dev/null 2>&1 || true
 if ! orca_json terminal send --terminal "$TO" --text "$(cat "$BRIEF")" --enter --wait-submit 15 --json >/dev/null; then

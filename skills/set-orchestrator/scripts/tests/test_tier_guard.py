@@ -215,6 +215,32 @@ class TestRoleGuard(TierBase):
         wj(self.state, st)
         self.assertEqual(self.to("term_w5").returncode, 0)
 
+    def brief(self):
+        d = os.path.join(os.path.dirname(self.state), "briefs")
+        with open(os.path.join(d, sorted(os.listdir(d))[0]), encoding="utf-8") as f:
+            return f.read()
+
+    def test_brief_names_the_pstack_skills_of_a_plan_task(self):
+        self.assertEqual(self.to("term_w4", "--title", "plan-import flow", "--family", "pstack").returncode, 0)
+        b = self.brief()
+        self.assertIn("Plan Task: first /pstack:in-your-own-words", b)
+        self.assertIn(" /pstack:sharpen ", b.split("Method skills you may invoke:")[1].splitlines()[0] + " ")
+        self.assertNotIn("Long Task:", b)
+
+    def test_brief_names_the_pstack_skills_of_a_verify_and_a_docs_task(self):
+        self.assertEqual(self.to("term_w1", "--title", "verify-fix app", "--family", "pstack").returncode, 0)
+        self.assertIn("Verify Task: /pstack:statechart", self.brief())
+        self.assertEqual(self.to("term_w2", "--title", "docs-readme", "--family", "pstack", "--task", "task_d").returncode, 0)
+
+    def test_long_task_keeps_a_decision_log_and_other_families_get_no_line(self):
+        self.assertEqual(self.to("term_w2", "--tier", "heavy", "--family", "pstack").returncode, 0)
+        self.assertIn("Long Task: keep a decision log with /pstack:show-me-your-work", self.brief())
+
+    def test_standard_task_and_other_family_get_no_kind_line(self):
+        self.assertEqual(self.to("term_w1", "--tier", "standard", "--family", "pstack").returncode, 0)
+        self.assertNotIn("Task: ", self.brief().split("Method skills you may invoke:")[1])
+        self.assertEqual(self.to("term_w2", "--tier", "heavy", "--family", "ak", "--task", "task_a").returncode, 0)
+
     def test_model_change_keeps_the_role(self):
         self.set_role("term_w2", "evaluator")
         sh([PY, ST, "roster-set", self.state, "term_w2", "--model", "sonnet"], SCRIPTS)
