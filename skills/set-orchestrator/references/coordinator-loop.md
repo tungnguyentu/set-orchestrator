@@ -130,7 +130,7 @@ You write the list, the worker does it and marks it, and you verify it.
 Good items (observable):
 - `1. Add failing test in path/to/file.test.ts for <behavior>`
 - `2. Implement until that test passes: <command>`
-- `3. Run <full acceptance command>, paste exit code`
+- `3. Run <acceptance command>, paste exit code`
 - `4. Commit on branch <name> with message <pattern>, do not push`
 
 Bad items (they invite skipping):
@@ -184,9 +184,9 @@ When the user runs the application, sees an error and pastes it back, the user i
 
 A new feature that passes its own check can still break a feature that worked before. Three checks cover that, and each one is part of the normal flow.
 
-1. The existing tests. Every implement Task's acceptance commands include the project's existing test suite, not only the new test. Take the whole suite when it runs in about ten minutes or less. Else take the suites of every module the change touches. Name a test that already failed before the Task in the spec ("fails before this Task: <test>"). It is then not charged to the worker, and not hidden either.
+1. The existing tests. An implement Task's acceptance commands hold the new test and the existing tests of every module the change touches, not the whole suite. Keep them under about a minute. The worker runs them, then `orca-done.sh` and `settle.sh` each rerun them, so a 4-minute suite costs 12 minutes per Task. The whole suite runs once per Run, as the acceptance of `verify-regression-<run slug>` (point 3). Name a test that already failed before the Task in the spec ("fails before this Task: <test>"). It is then not charged to the worker, and not hidden either.
 2. The callers. Before you write the spec, find what else uses the code the Task will change. Use GitNexus `impact` or Serena references when the session has them, else grep. Name the callers in the spec and add one Done-when item: "For each caller of <the changed code>: run its test or use its feature. Write the result per caller in the report". With pstack the worker runs `/pstack:blast-radius` for this item. When a report names a caller you did not list, widen the next spec.
-3. The feature map. A Run may change something a user can see. Then, after its last implement Task and before the final report, dispatch `verify-regression-<run slug>`. Its Done-when:
+3. The whole suite and the feature map. After the last implement Task of a Run and before the final report, dispatch `verify-regression-<run slug>`. Its acceptance is the whole test suite. A failure there names the Task to retry. When the Run changed nothing a user can see, its Done-when is the suite run, the failures with their cause, and "Change no file". Else its Done-when:
    1. Start the real application with the `verify-<app>` skill.
    2. Use every feature in the map that this Run did not mean to change, the way a user does.
    3. Report per feature: works as the map says, or differs, with the proof.
@@ -269,7 +269,7 @@ Rules for your own subagent:
 - Target, Change, and Tier (the lowest that fits, `model-routing.md`).
 - Original goal (the user's words), In scope, Out of scope, Constraints, and Ownership (the files it may edit).
 - Protected paths: tests, fixtures, snapshots, CI config, and the Ownership of settled Tasks. Never the Ownership of a Task in the same wave.
-- Observable acceptance: exact test and build commands, including the existing test suite ("Old features still work").
+- Observable acceptance: exact fast test and build commands, with the existing tests of the touched modules ("Old features still work").
 - A numbered Done-when list of 3 to 8 observable items (a file path, a command, or a UI check you can rerun). Never "implement X end-to-end". More than 8 steps means more Tasks chained with `--deps`.
 - A domain skill when one fits, for example `/ak-frontend-development` or `/ce-test-browser`, named in `Change:`. The family's Method line is in the worker contract, so do not repeat it.
 - "Commit (unless the user asked for no commit), do NOT push, do NOT deploy, no `git add -A`, state the branch."
