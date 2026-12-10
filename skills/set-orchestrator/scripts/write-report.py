@@ -2,13 +2,20 @@
 """Create or update the long-form report of a Task (the worker_done body stays short).
 
 File: .orca/tasks/<taskId>/report.json (or --report PATH)
-  {"taskId", "dispatchId", "steps": [{"id", "commands": [], "exitCode", "notes", "outputTail"}], "summary"}
+  {"taskId", "dispatchId", "steps": [{"id", "commands": [], "exitCode", "notes", "outputTail"}], "summary",
+   "notDone": [], "questions": []}
 
 Usage:
   write-report.py --task T [--dispatch D] [--report PATH] --step 2 --command "npm test" --exit-code 0 --notes "41 passed"
   write-report.py --task T --step 3 --run "npm run build"      # runs it, records command, exit code, output tail
   write-report.py --task T --summary "two-sentence summary"
-Repeated calls merge: commands are appended, exitCode/notes overwritten when given.
+  write-report.py --task T --not-done "<a part of the spec you did not do>" --question "<what you need to know>"
+Repeated calls merge: commands are appended, exitCode/notes overwritten when given, --not-done and
+--question appended without duplicates. The coordinator's settle.sh fails the Task while either list
+has an entry, so what is written there reaches the user instead of dying in a summary line.
+--replace-open empties notDone[] and questions[] first, then writes the ones given on that same line.
+orca-done.sh passes it, because its last call is the worker's whole statement. So an item written
+here lasts only until the next orca-done.sh call. Name it on that line as well, or it is gone.
 With --run the script exits with the command's exit code, so a failure is visible.
 """
 import argparse, json, os, subprocess, sys
@@ -25,12 +32,19 @@ def main():
     ap.add_argument("--exit-code", type=int)
     ap.add_argument("--notes")
     ap.add_argument("--summary")
+    ap.add_argument("--not-done", action="append", default=[], dest="not_done",
+                    help="a part of the spec this Task did not do (repeatable)")
+    ap.add_argument("--question", action="append", default=[], dest="questions",
+                    help="a question for the coordinator that is not yet answered (repeatable)")
+    ap.add_argument("--replace-open", action="store_true", dest="replace_open",
+                    help="empty notDone[] and questions[] first, so this call states every open item")
     ap.add_argument("--timeout", type=int, default=1800)
     a = ap.parse_args()
 
     path = a.report or os.path.join(".orca", "tasks", a.task, "report.json")
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    data = {"taskId": a.task, "dispatchId": a.dispatch or "", "steps": [], "summary": ""}
+    data = {"taskId": a.task, "dispatchId": a.dispatch or "", "steps": [], "summary": "",
+            "notDone": [], "questions": []}
     if os.path.exists(path):
         try:
             data.update(json.load(open(path, encoding="utf-8")))
@@ -67,6 +81,12 @@ def main():
         data["steps"].sort(key=lambda s: (len(str(s.get("id"))), str(s.get("id"))))
     if a.summary is not None:
         data["summary"] = a.summary
+    for key, new in (("notDone", a.not_done), ("questions", a.questions)):
+        kept = [] if a.replace_open else [str(x).strip() for x in (data.get(key) or []) if str(x).strip()]
+        for text in new:
+            if str(text).strip() and str(text).strip() not in kept:
+                kept.append(str(text).strip())
+        data[key] = kept
 
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:

@@ -15,10 +15,20 @@
 #   Skipped for a prompt that starts with "/" or "<" or has fewer than 3 words.
 #   When the roster has a planner (a Codex worker whose role is not evaluator), it also prints one
 #   line that names it: requirement analysis, plans and the outcome go to that worker, not to you.
+#   It also records the prompt as one open request (orch_state.py request-add; "image" is true only
+#   for an image marker or an image path outside a URL and outside code). Its first line names that
+#   request and the request-restate command for it. Then it prints the open requests, this one first
+#   and the oldest after it, 5 in all with the count of the rest, and the open questions, with the
+#   command that closes one. So the session cannot report a request as done while the ledger still
+#   holds it open, cannot lose the id of the request it just took, and cannot forget a question the
+#   user never answered.
 #   It also appends the prompt (not one that starts with "/" or "<") to
 #   <state dir>/user-said/<state file name>l, one JSON line {at, text}; the last 200 are kept. The
 #   resume hook prints the last ones back after a compaction, word for word.
-# Stop: when the last message asks the user a question (a sentence that ends in "?", outside code),
+# Stop: records every question paragraph of the last message as an open question of the ledger (at
+#   most 10; an open question asked again under its own id costs no entry), whether or not it blocks
+#   the stop and whether or not another Stop hook continued the turn (stop_hook_active). Then, when
+#   the last message asks the user a question (a sentence that ends in "?", outside code), it
 #   searches the text of the question's paragraph and blocks the stop once with {"decision":"block","reason":...}: the
 #   reason is one line that names <state dir>/ask-hook/<state file name>.txt (Claude Code shows the reason to the
 #   user, so the detail goes into that file): at most 2 hits per group, then what to do (withdraw the question when an entry answers it, confirm that the thing
@@ -106,9 +116,32 @@ def said(prompt):
         pass
 
 
+IMAGE_MARK = re.compile(r"\[Image\s*#\d+\]", re.I)
+IMAGE_PATH = re.compile(r"(?<![\w.:-])/?(?:[\w.~-]+/)*[\w.~-]+\.(?:png|jpe?g|webp|gif)\b", re.I)
+
+
+def has_image(text):
+    """True only for an [Image #N] marker or an image path. A .png inside a URL, a fenced block or
+    inline code is a file the user writes about, not an image they attached."""
+    t = re.sub(r"```.*?```|`[^`\n]*`", " ", str(text or ""), flags=re.S)
+    t = re.sub(r"(?:[a-z][a-z0-9+.-]*)://\S+|\bwww\.\S+", " ", t, flags=re.I)
+    return bool(IMAGE_MARK.search(t) or IMAGE_PATH.search(t))
+
+
+def ledger(state, here, text=None, image=False):
+    """Record the prompt as an open request, then return the lines about every open request and question."""
+    sys.path.insert(0, here)
+    import orch_state
+    focus = None
+    if text is not None:
+        focus = (orch_state.request_add(state, text, image) or {}).get("id")
+    with open(state, encoding="utf-8") as f:
+        return orch_state.ledger_lines(json.load(f), state, here, focus=focus, recorded=focus is not None)
+
+
 event = d.get("hook_event_name")
 if event == "UserPromptSubmit":
-    prompt = str(d.get("prompt") or "").strip()
+    prompt = raw = str(d.get("prompt") or "").strip()
     if prompt and prompt[:1] not in ("/", "<"):
         said(prompt)
     own = "\n".join(l for l in prompt.splitlines() if not l.lstrip().startswith(">")).strip()
@@ -116,6 +149,12 @@ if event == "UserPromptSubmit":
         prompt = own  # the user's own words, without the lines they quoted
     if prompt[:1] in ("/", "<") or len(set(words(prompt))) < 3:
         sys.exit(0)
+    try:  # the ledger must never cost the planner line or the work-log lookup below
+        # the request holds the user's own words (no quoted lines); an image anywhere in the prompt counts
+        for line in ledger(state, here, prompt, has_image(raw)):
+            print(line)
+    except Exception:
+        pass
     try:
         with open(state, encoding="utf-8") as f:
             st = json.load(f) or {}
@@ -145,14 +184,22 @@ if event == "UserPromptSubmit":
         print("Work log lookup for this prompt (automatic, from the pane's Tasks and commits; some lines can be "
               "unrelated). Read it before you say that something exists, write a spec, or ask the user:\n" + hits)
 elif event == "Stop":
-    if d.get("stop_hook_active"):
-        sys.exit(0)
     msg = re.sub(r"```.*?```|`[^`\n]*`", " ", str(d.get("last_assistant_message") or ""), flags=re.S)
     def asks(par):  # a sentence of 3 or more words that ends in a question mark
         return any(s.strip().endswith(("?", "？")) and len(words(s)) >= 3 for s in re.split(r"(?<=[.!?？])\s+|\n+", par))
 
     # the whole paragraph of each question: "Is this intended?" alone has no words to search with
     asked = [" ".join(par.split()) for par in re.split(r"\n\s*\n", msg) if asks(par)]
+    try:  # the ledger keeps every question until it is answered or withdrawn, blocked or not
+        sys.path.insert(0, here)
+        import orch_state
+        for par in asked[-10:]:
+            orch_state.question_add(state, par)
+    except Exception:
+        pass
+    # recorded first: a question asked in a turn that a Stop hook continued reaches the user as well
+    if d.get("stop_hook_active"):
+        sys.exit(0)
     if not asked or ran_worklog(str(d.get("transcript_path") or "")):
         sys.exit(0)
     question = " ".join(asked[-2:])[:900]

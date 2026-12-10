@@ -37,6 +37,37 @@
                                                  print one line per open dispatch of another Task whose
                                                  Ownership or Protected paths meet these; nothing when none
   orch_state.py note-autocompact STATE HANDLE    add HANDLE (or "self: user") to autocompact[] once
+  orch_state.py request-add STATE --text "<the user's words>" [--image]
+                                                 add one open request to requests[]; prints its JSON. A text longer
+                                                 than 600 characters is cut and the cut names the user-said file
+  orch_state.py request-restate STATE ID --text "<one sentence: which screen, which control, what changes>"
+                                                 [--screen "<tab> / <control>"] [--no-screen "<reason>"]
+                                                 a request with image true needs --screen or --no-screen (exit 2);
+                                                 a blank screen or blank reason is refused
+  orch_state.py request-close STATE ID... (--done TEXT | --partial TEXT | --no-work TEXT) [--evidence TEXT]
+                                                 all ids are written or none (exit 2). --done is refused while a
+                                                 Task of the request, or a Task one of them retries, is dispatched
+                                                 or active, and while a settled Task left not-done items that
+                                                 nothing resolved. Abandoned and dispatch_failed Tasks are not open
+                                                 work: they neither block nor count. With no settled Task, --done
+                                                 needs --evidence "<what a reader can check>". --partial and
+                                                 --no-work are refused while a Task of the request is still running.
+                                                 Closing a closed request is refused: reopen it first
+  orch_state.py request-reopen STATE ID... --reason "<why it is open again>"
+                                                 put a closed request back to open; its close goes to history[]
+  orch_state.py follow-up-check STATE TASK FOLLOW
+                                                 exit 2 when FOLLOW cannot be the follow-up of TASK (unknown,
+                                                 verify_failed, abandoned, dispatch_failed, or started earlier)
+  orch_state.py request-list STATE [--open]      one line per request (only open and partial with --open)
+  orch_state.py request-check STATE ID...        exit 2 when an id is unknown, closed or not restated; else print
+                                                 {"requests": [{id, restated, screen}]} for the brief
+  orch_state.py request-link STATE TASK ID...    add the Task id to each request's tasks[] (idempotent)
+  orch_state.py question-add STATE --text "<the question>"
+                                                 record one open question. A text that repeats an open question,
+                                                 word for word or under its id ("q1: ..."), adds nothing
+  orch_state.py question-close STATE ID... (--answer TEXT | --withdrawn TEXT)
+  orch_state.py question-list STATE [--open]     one line per question
+  orch_state.py ledger STATE [--scripts DIR]     the open requests and questions as the hooks print them
   orch_state.py extract-id KIND < orca.json     print result.<KIND>.id (KIND = task | dispatch)
   orch_state.py parse-done-when SPEC_FILE        print the numbered Done-when items, one per line
   orch_state.py gate-snapshot STATE SCRIPTS_DIR [--accept-gate-change]
@@ -299,6 +330,437 @@ def roster_set(path, handle, model=None, effort=None, role=None):
     return bool(found)
 
 
+# ---- request and question ledger --------------------------------------------------------------
+# What the user asked for, and what we asked the user, survive a compaction only on disk. Every
+# prompt of 3 or more words becomes one open request (orchestrator-ask-hook.sh). A request is
+# dispatched only after it is restated, and it is closed only as done, partial or no_work.
+OPEN_REQUEST_STATUSES = ("open", "partial")
+REQUEST_STATUSES = ("open", "done", "partial", "no_work")
+QUESTION_STATUSES = ("open", "answered", "withdrawn")
+# a Task in one of these was given up: it is not open work, and it is not work that was done either
+GAVE_UP_STATUSES = ("abandoned", "dispatch_failed")
+# a Task in one of these will not do the rest of another Task, so it is no follow-up
+BAD_FOLLOW_UP_STATUSES = ("verify_failed", "abandoned", "dispatch_failed")
+REQUEST_TEXT_LIMIT = 600  # the user's full words live in the user-said file, which the cut names
+# closed requests and questions kept per state file, pruned when one is added or closed. An open or
+# partial entry is never dropped, because it is work the user is still owed.
+CLOSED_KEPT = 100
+
+
+def next_id(items, prefix):
+    n = 0
+    for it in items:
+        m = re.fullmatch(prefix + r"(\d+)", str((it or {}).get("id") or ""))
+        if m:
+            n = max(n, int(m.group(1)))
+    return f"{prefix}{n + 1}"
+
+
+def find_by_id(items, ident):
+    for it in items or []:
+        if isinstance(it, dict) and str(it.get("id")) == str(ident):
+            return it
+    return None
+
+
+def user_said_path(state_path):
+    """The file orchestrator-ask-hook.sh appends the user's own words to, one JSON line per prompt."""
+    return os.path.join(os.path.dirname(os.path.abspath(state_path)), "user-said",
+                        os.path.basename(state_path) + "l")
+
+
+def cut_text(text, said=None, limit=REQUEST_TEXT_LIMIT):
+    """The request text, with a marker when it was cut: how long the whole was and where it is kept."""
+    t = str(text or "")
+    if len(t) <= limit:
+        return t
+    where = f"the last line of {said}" if said else "the last line of the user-said file of this state file"
+    return (t[:limit] + f"\n[cut after {limit} of {len(t)} characters. The user's full words are {where}, "
+            "up to 4000 characters.]")
+
+
+def prune_closed(items, open_statuses):
+    """Every open entry, and the last CLOSED_KEPT closed ones, in the order they were added."""
+    closed = [i for i, it in enumerate(items)
+              if not (isinstance(it, dict) and it.get("status") in open_statuses)]
+    drop = set(closed[:-CLOSED_KEPT]) if len(closed) > CLOSED_KEPT else set()
+    return [it for i, it in enumerate(items) if i not in drop]
+
+
+def request_add(path, text, image=False):
+    """Append one open request. Returns the new record."""
+    rec = {}
+    said = user_said_path(path)
+    body = cut_text(text, said if os.path.isfile(said) else None)
+
+    def mutate(state):
+        reqs = state.setdefault("requests", [])
+        reqs[:] = prune_closed(reqs, OPEN_REQUEST_STATUSES)
+        rec.update({"id": next_id(reqs, "r"), "at": now_ts(), "text": body,
+                    "image": bool(image), "restated": None, "screen": None, "no_screen": None,
+                    "status": "open", "note": None, "tasks": []})
+        reqs.append(dict(rec))
+    locked_update(path, mutate)
+    return rec
+
+
+def question_add(path, text):
+    """Record one open question we asked the user.
+
+    A paragraph repeats an open question only when it starts with that question's id and a colon
+    ("q1: ..."), or when its text is that question's text. Merely naming q1, or holding a word like
+    "Q3", is a new question. So asking an open question again costs no entry, and a second question
+    in the same breath is never swallowed."""
+    out = {}
+    t = " ".join(str(text or "").split())[:REQUEST_TEXT_LIMIT]
+    m = re.match(r"(q\d+)\s*:", t, re.I)
+    cited = m.group(1).lower() if m else None
+
+    def mutate(state):
+        qs = state.setdefault("questions", [])
+        for q in qs:
+            if not isinstance(q, dict) or q.get("status") != "open":
+                continue
+            if str(q.get("text") or "") == t or (cited and str(q.get("id") or "").lower() == cited):
+                return
+        if not t:
+            return
+        qs[:] = prune_closed(qs, ("open",))
+        rec = {"id": next_id(qs, "q"), "at": now_ts(), "text": t, "status": "open", "note": None}
+        qs.append(rec)
+        out.update(rec)
+    locked_update(path, mutate)
+    return out or None
+
+
+def request_restate(path, rid, text, screen=None, no_screen=None):
+    """Write the one-sentence restatement (and the screen) of a request. Raises ValueError with the fix."""
+    if not str(text or "").strip():
+        raise ValueError('--text "<one sentence: which screen, which control, what changes>" is required')
+    if screen is not None and not str(screen).strip():
+        raise ValueError('--screen needs the exact tab and control the screenshot shows ("<tab> / <control>"); '
+                         'a blank screen names nothing. Use --no-screen "<why the image shows no screen>" when '
+                         'the image is not a screen')
+    if no_screen is not None and not str(no_screen).strip():
+        raise ValueError('--no-screen needs the reason why the image shows no screen; a blank reason says nothing')
+    err = []
+
+    def mutate(state):
+        r = find_by_id(state.get("requests"), rid)
+        if r is None:
+            err.append(f"no request {rid} (see: orch_state.py request-list {path})")
+            return
+        if r.get("image") and not (screen or no_screen or str(r.get("screen") or "").strip()
+                                   or str(r.get("no_screen") or "").strip()):
+            err.append(f'request {rid} came with an image, so the restatement must name the screen: add '
+                       f'--screen "<tab> / <control>" (the exact tab and control the screenshot shows) or '
+                       f'--no-screen "<why the image shows no screen>"')
+            return
+        r["restated"] = " ".join(str(text).split())
+        if screen:
+            r["screen"] = " ".join(str(screen).split())
+        if no_screen:
+            r["no_screen"] = " ".join(str(no_screen).split())
+    locked_update(path, mutate)
+    if err:
+        raise ValueError(err[0])
+
+
+def attempt_chain(state, task_id):
+    """Every attempt at this Task, oldest first: what it retries, itself, and what retries it.
+
+    A Task the user is owed is finished only when no attempt at it is still running, so the chain
+    runs in both directions from the Task the request names."""
+    retries = {}
+    for d in state.get("dispatches") or []:
+        if isinstance(d, dict) and d.get("retry_of") and d.get("task_id"):
+            retries.setdefault(str(d["retry_of"]), d)
+    start = find_entry(state, task_id)
+    cur, d, seen, back = str(task_id), start, {str(task_id)}, []
+    while d is not None and d.get("retry_of") and str(d["retry_of"]) not in seen:
+        cur = str(d["retry_of"])
+        seen.add(cur)
+        d = find_entry(state, cur)
+        back.append((cur, d))
+    chain = list(reversed(back)) + [(str(task_id), start)]
+    cur = str(task_id)
+    while cur in retries:
+        nxt = retries[cur]
+        cur = str(nxt.get("task_id"))
+        if cur in seen:
+            break
+        seen.add(cur)
+        chain.append((cur, nxt))
+    return chain
+
+
+def last_attempt(state, task_id):
+    """(id, entry) of the last attempt at this Task; the entry is None when no attempt is recorded."""
+    return attempt_chain(state, task_id)[-1]
+
+
+def unresolved_items(state, task_id, entry, seen=None):
+    """Not-done items or worker questions of a settled Task that nothing resolved yet.
+
+    An accepted partial resolves them. A follow-up Task resolves them only once that Task is itself
+    settled and clean, because an active follow-up is still work the user was promised. A follow-up
+    that failed and was retried is judged by its last attempt, so a settled retry resolves them too."""
+    seen = seen if seen is not None else set()
+    v = entry.get("verify") or {}
+    items = list(v.get("not_done") or []) + list(v.get("worker_questions") or [])
+    if not items or v.get("partial_accepted"):
+        return []
+    follow = v.get("follow_up")
+    if not follow:
+        return [f"{task_id}: {len(items)} item(s) the worker left not done or open"]
+    if str(follow) in seen:
+        return [f"{task_id}: the follow-up chain loops at {follow}"]
+    seen.add(str(follow))
+    fid, f = last_attempt(state, follow)
+    if f is None:
+        return [f"{task_id}: follow-up Task {follow} is not in the state file"]
+    if f.get("status") != "settled":
+        return [f"{task_id}: follow-up Task {fid} is {f.get('status') or 'unknown'}, not settled"]
+    seen.add(str(fid))
+    return unresolved_items(state, fid, f, seen)
+
+
+def request_work(state, req):
+    """(blockers, running, settled) of one request.
+
+    blockers: why it cannot be reported as done. running: the Tasks of the request still dispatched
+    or active, which also stop --partial and --no-work. settled: how many of its Tasks finished
+    clean. A Task that was retried is judged by its last attempt, but any attempt at it that still
+    runs is work in flight. An abandoned or dispatch_failed Task is neither: it blocks nothing and
+    counts for nothing."""
+    blockers, running, settled = [], [], 0
+    for tid in req.get("tasks") or []:
+        chain = attempt_chain(state, tid)
+        live = [(cid, d) for cid, d in chain if d is not None and d.get("status") in OPEN_STATUSES]
+        if live:
+            running += [f"{cid} is {d.get('status')}, not settled" for cid, d in live]
+            continue
+        cid, d = chain[-1]
+        if d is None:
+            blockers.append(f"{tid} has no entry in dispatches[]")
+        elif d.get("status") == "settled":
+            items = unresolved_items(state, cid, d)
+            blockers += items
+            settled += 0 if items else 1
+        elif d.get("status") not in GAVE_UP_STATUSES:
+            blockers.append(f"{cid} is {d.get('status') or 'unknown'}, not settled")
+    return running + blockers, running, settled
+
+
+def request_close(path, ids, status, note, evidence=None):
+    """Close requests as done, partial or no_work. Every id is written or none.
+
+    Raises ValueError with the fix, before anything is written."""
+    if status not in ("done", "partial", "no_work"):
+        raise ValueError("give exactly one of --done, --partial, --no-work, each with a text")
+    if not str(note or "").strip():
+        raise ValueError(f"--{status.replace('_', '-')} needs a text: " + {
+            "done": "the evidence a reader can check",
+            "partial": "what is missing, in the words you told the user",
+            "no_work": "why no Task was needed"}[status])
+    if not ids:
+        raise ValueError("give at least one request id")
+    hit = []
+
+    def mutate(state):
+        chosen = []
+        for rid in ids:
+            r = find_by_id(state.get("requests"), rid)
+            if r is None:
+                raise ValueError(f"no request {rid} (see: orch_state.py request-list {path}); nothing was closed")
+            if r.get("status") not in OPEN_REQUEST_STATUSES:
+                raise ValueError(f'request {rid} is already closed ({r.get("status")}): '
+                                 f'"{one_line(r.get("note"), 120)}". Closing it again would overwrite that. '
+                                 f'Reopen it first: orch_state.py request-reopen {path} {rid} '
+                                 f'--reason "<why it is open again>". Nothing was closed.')
+            blockers, running, settled = request_work(state, r)
+            if status == "done" and blockers:
+                raise ValueError(f"request {rid} cannot be closed as done: " + "; ".join(blockers[:4]) +
+                                 '. Settle every Task of the request first, or close it with '
+                                 '--partial "<what is missing, told to the user>". Nothing was closed.')
+            if status == "done" and not settled and not str(evidence or "").strip():
+                raise ValueError(f"request {rid} has no settled Task, so nothing proves it is done. Close it "
+                                 f'with --partial "<what is missing, told to the user>" or --no-work "<why no '
+                                 f'Task was needed>". Did you do it outside a Task? Then add --evidence "<what a '
+                                 f'reader can check>". Nothing was closed.')
+            if status != "done" and running:
+                raise ValueError(f"request {rid} cannot be closed as {status} while its work runs: " +
+                                 "; ".join(running[:4]) + ". Settle or abandon each Task first. Nothing was closed.")
+            chosen.append(r)
+        for r in chosen:
+            if str(r.get("note") or "").strip():  # a partial already told the user what was missing
+                r.setdefault("history", []).append({"at": now_ts(), "status": r.get("status"),
+                                                    "note": r.get("note"), "reason": f"closed as {status}"})
+            r.update({"status": status, "note": " ".join(str(note).split())})
+            if str(evidence or "").strip():
+                r["evidence"] = " ".join(str(evidence).split())
+            hit.append(r.get("id"))
+        state["requests"] = prune_closed(state.get("requests") or [], OPEN_REQUEST_STATUSES)
+    locked_update(path, mutate)
+    return hit
+
+
+def request_reopen(path, ids, reason):
+    """Put closed requests back to open; each close goes to the request's history[]."""
+    if not str(reason or "").strip():
+        raise ValueError('--reason "<why it is open again>" is required')
+    if not ids:
+        raise ValueError("give at least one request id")
+    hit = []
+
+    def mutate(state):
+        chosen = []
+        for rid in ids:
+            r = find_by_id(state.get("requests"), rid)
+            if r is None:
+                raise ValueError(f"no request {rid} (see: orch_state.py request-list {path}); nothing was reopened")
+            if r.get("status") in OPEN_REQUEST_STATUSES:
+                raise ValueError(f"request {rid} is {r.get('status')}, so it is not closed; nothing was reopened")
+            chosen.append(r)
+        for r in chosen:
+            r.setdefault("history", []).append({"at": now_ts(), "status": r.get("status"), "note": r.get("note"),
+                                                "reason": " ".join(str(reason).split())})
+            r.update({"status": "open", "note": None})
+            hit.append(r.get("id"))
+    locked_update(path, mutate)
+    return hit
+
+
+def question_close(path, ids, status, note):
+    """Close questions as answered or withdrawn. Every id is written or none."""
+    if status not in ("answered", "withdrawn"):
+        raise ValueError("give exactly one of --answer, --withdrawn, each with a text")
+    if not str(note or "").strip():
+        raise ValueError(f"--{'answer' if status == 'answered' else 'withdrawn'} needs a text")
+    if not ids:
+        raise ValueError("give at least one question id")
+    hit = []
+
+    def mutate(state):
+        chosen = []
+        for qid in ids:
+            q = find_by_id(state.get("questions"), qid)
+            if q is None:
+                raise ValueError(f"no question {qid} (see: orch_state.py question-list {path}); nothing was closed")
+            chosen.append(q)
+        for q in chosen:
+            q.update({"status": status, "note": " ".join(str(note).split())})
+            hit.append(q.get("id"))
+        state["questions"] = prune_closed(state.get("questions") or [], ("open",))
+    locked_update(path, mutate)
+    return hit
+
+
+def follow_up_error(state, task_id, follow):
+    """Why `follow` cannot be the follow-up of `task_id`, or "" when it can.
+
+    The follow-up is the Task that does the rest, so it must be a dispatch of this Run that started
+    at or after this Task and that is still able to deliver."""
+    f = find_entry(state, follow)
+    if f is None:
+        return (f"no Task {follow} in the state file. Dispatch the rest as a Task of this Run first, then settle "
+                f"this one with --follow-up <its task id>")
+    status = str(f.get("status") or "unknown")
+    if status in BAD_FOLLOW_UP_STATUSES:
+        return (f"Task {follow} is {status}, so it will not do the rest. Dispatch the rest again (a retry with "
+                f"--attempt 2 --retry-of {follow}) and name that Task, or rerun with --accept-partial "
+                f'"<what you tell the user is missing>"')
+    mine = parse_ts((find_entry(state, task_id) or {}).get("started"))
+    theirs = parse_ts(f.get("started"))
+    if mine is not None and (theirs is None or theirs < mine):
+        return (f"Task {follow} started {f.get('started') or 'at an unknown time'}, before this Task started "
+                f"{(find_entry(state, task_id) or {}).get('started')}. A Task that ran before this one cannot "
+                f"hold its open items. Dispatch the rest as a new Task and name that one")
+    return ""
+
+
+def request_link(path, task_id, ids):
+    """Record that this Task serves these requests (idempotent)."""
+    def mutate(state):
+        for rid in ids:
+            r = find_by_id(state.get("requests"), rid)
+            if r is not None and str(task_id) not in [str(t) for t in r.setdefault("tasks", [])]:
+                r["tasks"].append(str(task_id))
+    locked_update(path, mutate)
+
+
+def request_check(state, ids):
+    """(records, error): the requests a dispatch may use, or why it may not."""
+    out = []
+    for rid in ids:
+        r = find_by_id(state.get("requests"), rid)
+        if r is None:
+            return [], f"no request {rid} (see: orch_state.py request-list <state> --open)"
+        if r.get("status") not in OPEN_REQUEST_STATUSES:
+            return [], f"request {rid} is closed ({r.get('status')}): {r.get('note') or 'no note'}"
+        if not str(r.get("restated") or "").strip():
+            return [], (f'request {rid} is not restated. Run: orch_state.py request-restate <state> {rid} '
+                        f'--text "<one sentence: which screen, which control, what changes>"'
+                        + (' --screen "<tab> / <control>"' if r.get("image") else "")
+                        + ". Show that sentence to the user in the same turn, and keep working: it is a "
+                          "correction they can make, not a question you wait for.")
+        out.append({"id": r["id"], "restated": r["restated"], "screen": r.get("screen") or ""})
+    return out, ""
+
+
+def one_line(value, n=200):
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(value or "")).strip()[:n]
+
+
+def ledger_lines(state, state_path, scripts_dir, limit=5, focus=None, recorded=False):
+    """The open requests and open questions, as both hooks print them in front of the model.
+
+    focus is the id the caller cares about: the request just recorded for this prompt, or the newest
+    open one after a compaction. It is named first and shown first, so it is never hidden behind
+    older requests. recorded says that this prompt is what made it, which the ask hook passes."""
+    st = os.path.join(scripts_dir or os.path.dirname(os.path.abspath(__file__)), "orch_state.py")
+    lines = []
+    reqs = [r for r in state.get("requests") or []
+            if isinstance(r, dict) and r.get("status") in OPEN_REQUEST_STATUSES]
+    if reqs:
+        first = find_by_id(reqs, focus) if focus else None
+        if first is not None and recorded:
+            lines.append(f"This prompt is request {first['id']}. Next: python3 '{st}' request-restate "
+                         f"'{state_path}' {first['id']} --text \"<one sentence: which screen, which control, what "
+                         "changes>\"" + (' --screen "<tab> / <control>"' if first.get("image") else "") +
+                         ", shown to the user in this turn.")
+        rest = [r for r in reqs if r is not first]
+        shown = ([first] if first is not None else []) + rest[:limit - (1 if first is not None else 0)]
+        lines.append(f"Requests of this user still open ({len(reqs)}). Each one is theirs until you close it:")
+        for r in shown:
+            tasks = []
+            for tid in r.get("tasks") or []:
+                d = find_entry(state, tid) or {}
+                tasks.append(f"{one_line(tid, 40)} ({d.get('status') or 'not dispatched'})")
+            lines.append(f"- {r.get('id')} [{r.get('status')}] \"{one_line(r.get('text'), 80)}\" | "
+                         + (f"restated: {one_line(r.get('restated'), 120)}" if r.get("restated") else "NOT RESTATED")
+                         + (f" | screen: {one_line(r.get('screen'), 60)}" if r.get("screen") else "")
+                         + " | Tasks: " + (", ".join(tasks) if tasks else "none"))
+        if len(reqs) > len(shown):
+            lines.append(f"- and {len(reqs) - len(shown)} more (orch_state.py request-list '{state_path}' --open)")
+        lines.append(f"Every one of them ends in one of: python3 '{st}' request-close '{state_path}' <id> "
+                     '--done "<evidence>" | --partial "<what is missing, told to the user>" | '
+                     '--no-work "<reason>". Do not tell the user a request is done while it is open, and do not '
+                     'dispatch a request before request-restate wrote its one sentence.')
+    qs = [q for q in state.get("questions") or [] if isinstance(q, dict) and q.get("status") == "open"]
+    if qs:
+        lines.append(f"Questions you asked the user and that are still open ({len(qs)}):")
+        for q in qs[:limit]:
+            lines.append(f"- {q.get('id')} \"{one_line(q.get('text'), 160)}\"")
+        if len(qs) > limit:
+            lines.append(f"- and {len(qs) - limit} more (orch_state.py question-list '{state_path}')")
+        lines.append(f"When the user has answered one, close it: python3 '{st}' question-close '{state_path}' <id> "
+                     '--answer "<their answer>" (or --withdrawn "<why it no longer matters>"). A question that '
+                     'stays open is unanswered: ask it again at the end of your next report, starting with its id '
+                     '("q1: ..."), and never report work as finished while it waits.')
+    return lines
+
+
 # ---- gate snapshot ---------------------------------------------------------------------------
 # Workers run as the same OS user in bypass mode, so they can edit this skill's scripts. The
 # coordinator therefore freezes the gate scripts once (trust on first use, at the first
@@ -436,6 +898,94 @@ def parse_done_when(text):
     return out
 
 
+# Every flag of the ledger commands takes the token after it, whatever that token looks like, so a
+# text or an id may start with "--". A flag this table does not name is a mistake, never an id.
+VALUE_FLAGS = ("--text", "--screen", "--no-screen", "--done", "--partial", "--no-work", "--answer",
+               "--withdrawn", "--evidence", "--reason", "--scripts")
+BOOL_FLAGS = ("--image", "--open")
+
+
+def ledger_args(argv, start):
+    """(positional ids, {flag: value}) of a ledger command. Raises ValueError on a flag we do not know."""
+    ids, flags, i = [], {}, start
+    while i < len(argv):
+        a = argv[i]
+        if a in VALUE_FLAGS:
+            if i + 1 >= len(argv):
+                raise ValueError(f"{a} needs a value")
+            flags[a] = argv[i + 1]
+            i += 2
+            continue
+        if a in BOOL_FLAGS:
+            flags[a] = True
+            i += 1
+            continue
+        if a.startswith("--"):
+            raise ValueError(f"unknown flag {a} (see the header of orch_state.py)")
+        ids.append(a)
+        i += 1
+    return ids, flags
+
+
+def ledger_main(cmd, argv):
+    """The requests[] and questions[] commands (see this module's docstring)."""
+    path = argv[2]
+    try:
+        ids, flags = ledger_args(argv, 3)
+        if cmd == "request-add":
+            print(json.dumps(request_add(path, flags.get("--text") or "", "--image" in flags), ensure_ascii=False))
+        elif cmd == "question-add":
+            rec = question_add(path, flags.get("--text") or "")
+            print(json.dumps(rec or {"skipped": "the same question is already recorded"}, ensure_ascii=False))
+        elif cmd == "request-restate":
+            request_restate(path, ids[0], flags.get("--text"), flags.get("--screen"), flags.get("--no-screen"))
+        elif cmd == "request-close":
+            given = [s for s in ("done", "partial", "no_work") if "--" + s.replace("_", "-") in flags]
+            status = given[0] if len(given) == 1 else None
+            note = flags.get("--" + str(status).replace("_", "-")) or ""
+            print(json.dumps({"closed": request_close(path, ids, status, note, flags.get("--evidence"))}))
+        elif cmd == "request-reopen":
+            print(json.dumps({"reopened": request_reopen(path, ids, flags.get("--reason") or "")}))
+        elif cmd == "question-close":
+            given = [s for s in ("answer", "withdrawn") if "--" + s in flags]
+            status = {"answer": "answered", "withdrawn": "withdrawn"}[given[0]] if len(given) == 1 else None
+            note = flags.get("--" + given[0]) if given else ""
+            print(json.dumps({"closed": question_close(path, ids, status, note or "")}))
+        elif cmd == "request-link":
+            request_link(path, ids[0], ids[1:])
+        elif cmd == "request-check":
+            recs, err = request_check(load(path), ids)
+            if err:
+                print(f"request-check: {err}", file=sys.stderr)
+                return 2
+            print(json.dumps({"requests": recs}, ensure_ascii=False))
+        elif cmd == "request-list":
+            only_open = "--open" in flags
+            for r in load(path).get("requests") or []:
+                if only_open and r.get("status") not in OPEN_REQUEST_STATUSES:
+                    continue
+                print(f"{r.get('id')}\t{r.get('status')}\t{'image' if r.get('image') else 'no-image'}\t"
+                      f"{r.get('restated') or 'NOT RESTATED'}\t{r.get('screen') or '-'}\t"
+                      f"{','.join(str(t) for t in r.get('tasks') or []) or '-'}\t{one_line(r.get('text'), 120)}")
+        elif cmd == "question-list":
+            only_open = "--open" in flags
+            for q in load(path).get("questions") or []:
+                if only_open and q.get("status") != "open":
+                    continue
+                print(f"{q.get('id')}\t{q.get('status')}\t{one_line(q.get('text'), 200)}")
+        elif cmd == "ledger":
+            for line in ledger_lines(load(path), path, flags.get("--scripts") or
+                                     os.path.dirname(os.path.abspath(__file__))):
+                print(line)
+    except ValueError as e:
+        print(f"{cmd}: {e}", file=sys.stderr)
+        return 2
+    except IndexError:
+        print(f"{cmd}: an id is required (see the header of orch_state.py)", file=sys.stderr)
+        return 2
+    return 0
+
+
 def main(argv):
     if len(argv) < 2:
         print(__doc__, file=sys.stderr)
@@ -565,6 +1115,15 @@ def main(argv):
         if not roster_set(argv[2], argv[3], opts["--model"], opts["--effort"], opts["--role"]):
             print(f"roster-set: no roster entry for {argv[3]}", file=sys.stderr)
             return 3
+        return 0
+    if cmd in ("request-add", "request-restate", "request-close", "request-reopen", "request-list",
+               "request-check", "request-link", "question-add", "question-close", "question-list", "ledger"):
+        return ledger_main(cmd, argv)
+    if cmd == "follow-up-check":
+        err = follow_up_error(load(argv[2]), argv[3], argv[4])
+        if err:
+            print(f"follow-up-check: --follow-up {argv[4]}: {err}", file=sys.stderr)
+            return 2
         return 0
     if cmd == "extract-id":
         try:

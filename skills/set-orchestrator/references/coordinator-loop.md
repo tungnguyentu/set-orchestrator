@@ -68,8 +68,11 @@ Checklist: $CHECKLIST
 Report: $REPORT
 Skill: $SKILL
 Finish ONLY: bash $SKILL/scripts/orca-done.sh --from $W --task $TASK --dispatch $DISPATCH --checklist $CHECKLIST --report $REPORT --expect-spec-hash $SPEC_HASH --summary "…"
+Not done or a question: add --not-done "…" and --question "…" to that same line, once per item.
 === TASK ===
 Goal: <--goal>
+Request <id>: <the restatement, one line per --request id>
+Screen: <tab / control, only for a request that has one>
 Change: <--change>
 Ownership: <--ownership>
 Out of scope: <--out-of-scope>
@@ -79,6 +82,7 @@ Done-when: see checklist (mark with: python3 $SKILL/scripts/mark-item.py --check
 
 With the `pstack` family, two more lines follow. The first is "Method skills you may invoke:" with every pstack skill the worker may call. The second depends on the title or tier. It is "Plan Task:" for `plan-`, "Verify Task:" for `verify-`, and "Docs Task:" for `docs-`. It is "Long Task:" for a `heavy` or `frontier` Task.
 
+- The `Request <id>` and `Screen` lines come from `--request <id>`, so the worker sees your restatement and the exact control. A `verify-` Task of a request with a screen also gets one line that tells it to open that screen and compare.
 - The full spec lives in the Orca Task and in the checklist. The gate enforces the checklist whatever the brief's length.
 - Put these into `Change:` in a few words: the retry reason, a domain skill, the branch, a no-commit instruction, the performance line. Write a domain skill as "also load `<skill>` first". Never paste the contract text, the Method or Context lines, or the ask rule into a brief.
 
@@ -264,7 +268,11 @@ Rules for your own subagent:
 
 ## Loop steps in detail (numbering matches SKILL.md)
 
-**Step 1, Spec.** For a short request that needs several Tasks, write the outcome first ("Outcome before Tasks"). Then write a self-contained spec per Task:
+**Step 1, Restate, then spec.** The hook wrote the user's prompt into `requests[]` as one open request. Before any spec, restate that request in one sentence: which screen, which control, what changes. Write it with `orch_state.py request-restate <state> <id> --text "..."`, and show the same sentence to the user in that turn. Do not wait for an answer, because it is a correction they can make while the work runs.
+
+When the request came with an image, the sentence must name the exact tab and control the screenshot shows. Record them with `--screen "<tab> / <control>"`. `dispatch.sh` refuses a request that has no restatement, and it refuses an image request that has no screen. Never guess a tab name from the words alone. When the image shows no screen, say why with `--no-screen "<reason>"`.
+
+For a short request that needs several Tasks, write the outcome first ("Outcome before Tasks"). Then write a self-contained spec per Task:
 
 - Target, Change, and Tier (the lowest that fits, `model-routing.md`).
 - Original goal (the user's words), In scope, Out of scope, Constraints, and Ownership (the files it may edit).
@@ -292,8 +300,9 @@ The worker contract and `orca-done.sh` cover evidence, the ask rule and completi
 2. Exit 0 still needs your eye. Check `unverifiedItems` (plain-text evidence) yourself, and check that the evidence matches the diff.
 3. Read the diff: `git log --oneline -3`, `git show --stat <hash>`. It must stay inside Ownership and must not damage out-of-scope files. Test counts must be plausible. Rerun the acceptance commands when in doubt. For a no-commit Task, use `git status --short` and read the changed files.
 4. Scope. `settle.sh` fails while the Task committed files outside its Ownership. Judge each file. A test or a note next to an owned file is normal: rerun with `--accept-scope "<reason>"` and name it in the final report. An unrelated file is scope creep: send a follow-up Task to revert it. When the file belonged to the change, accept it and widen Ownership in the next spec.
-5. Skill use. An implementation or bug Task with no skill call in its body or transcript (`worker-read --dispatch <id> --source transcript`) is a verification issue. Note it and name the skill in the retry spec.
-6. The performance checklist and, for a long Task, its decision log.
+5. Open items of the worker. `settle.sh` fails the Task while its report holds `notDone` or `questions` entries from `orca-done.sh`. Read each one. Answer a question, or tell the user what is missing. Then accept the Task with `--accept-partial "<reason>"`, or dispatch the rest and settle with `--follow-up <task id>`. Never settle around them, because that is how a part the user asked for disappears. The follow-up must be a Task of this Run that started after this one. A Task that is `verify_failed`, abandoned or `dispatch_failed` is refused, because it will not do the rest. The worker can also clear an item itself. When it finishes the part, it runs `orca-done.sh` again without that item, and the report is clean again.
+6. Skill use. An implementation or bug Task with no skill call in its body or transcript (`worker-read --dispatch <id> --source transcript`) is a verification issue. Note it and name the skill in the retry spec.
+7. The performance checklist and, for a long Task, its decision log.
 
 **Step 6, own context.** At every wave boundary and after each `check --wait` return, read your own `Context ██░░ NN%` line with `ORCA terminal read --terminal $SELF --limit 20`. A chat session cannot read itself: use the figure the harness shows you, or treat every third wave as the threshold. Above 70 %:
 
@@ -308,6 +317,9 @@ Auto-compact runs no handoff, so this pass must come first. Never do it while a 
 - First line: done or not done.
 - A table with one row per Task. Columns: title, tier, agent, terminal, model, effort, attempts, outcome, commit or `no commit`, tests, your verification, performance result.
 - The regression line ("Old features still work") and the proof per visible Task ("Show proof, not diffs").
+- Every request in `requests[]` that is still open or partial, with its id, the user's words and what is missing. Close each one you can first: `request-close <id> --done "<evidence>"`, `--partial "<what is missing>"` or `--no-work "<reason>"`. `--done` is refused while an attempt at one of its Tasks still runs or left open items. The ledger, not your memory, decides what you may call finished. A request whose Tasks were all abandoned has no settled work. Close it as partial or no_work, or add `--evidence "<what a reader can check>"` when you did the work outside a Task. `--partial` and `--no-work` wait for the running Tasks too. Closing a closed request is refused. When the user comes back to one, run `request-reopen <id> --reason "<why>"` first. It keeps the old note in the request's `history`.
+- Every question in `questions[]` that is still open, asked again in full. A question the user never answered is not closed by time.
+- Shape the part that waits on the user like `/pstack:ketchup`. Per call: your pick, what it changes, the evidence for it, and the risk. The user decides from the report alone, without opening a file or a Task.
 - The questions forwarded to the user and the answers given.
 - Retried Tasks, the rung each retry used and why. One line with the counts: passed on the first attempt, passed on the retry, stopped.
 - Every `tier_override`, `role_override`, `overlap_override`, scope acceptance, `keep_context` reason, and every abandoned dispatch with its `abandon_reason`.

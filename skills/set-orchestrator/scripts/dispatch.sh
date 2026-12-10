@@ -10,8 +10,24 @@
 #     [--agent <type>] [--agent-title <claude-1>] [--wave N] [--attempt 2 --retry-of <failed task id>] \
 #     [--family ak|ce|superpowers|pstack|none] [--orca <exe>] [--force-checklist] [--resend] [--accept-gate-change] [--dry-run] \
 #     --tier light|standard|heavy|frontier [--tier-override "<reason>"] [--frontier-accepted "<user's words>"] \
-#     [--max-per-context N] [--keep-context "<reason>"] [--role-override "<reason>"] [--allow-overlap "<reason>"]
+#     [--max-per-context N] [--keep-context "<reason>"] [--role-override "<reason>"] [--allow-overlap "<reason>"] \
+#     (--request <r1>[,<r2>...] | --no-request "<reason>")
 #
+# Request ledger: while the state file has a "requests" key (orchestrator-ask-hook.sh writes one
+# request per user prompt), every dispatch names the user requests it serves with --request, or
+# says with --no-request "<reason>" that it serves none (your own regression Task, for example).
+# Without the key (a Run started before the ledger) neither flag is required. Ids are split on commas
+# and on any whitespace, newlines included, and none is dropped: an id that looks like a flag, and an
+# empty list, are exit 2. A Task that already has requests in its entry keeps them when neither flag
+# is given (a --resend writes its Request and Screen lines again), and --no-request on such a Task is
+# refused. Exit 2 as well when both flags are missing, when an id is unknown or closed, and when a
+# request has no restatement yet: then run
+# "orch_state.py request-restate <state> <id> --text ..." and show that sentence to the user in the
+# same turn, without waiting for an answer. The brief gets a "Request:" line per id, and a "Screen:"
+# line for a request whose restatement names a screen (the exact tab and control of the user's
+# screenshot). A verify- Task of such a request is also told to open that screen in the running
+# application and compare it with the request. The entry records request[] and screen, and each
+# request records the Task id in its tasks[].
 # Steps: task-create (unless --task) -> init-checklist.py (specHash + coordinator-side spec copy
 # in <state dir>/specs/<task>.json) -> install-worker-contract.sh (no-op when current) ->
 # orchestration dispatch (no --inject) -> state entry -> short brief (<state dir>/briefs/<task>.txt,
@@ -77,6 +93,7 @@ TIER=""; TIER_OVERRIDE=""; FRONTIER_QUOTE=""; OVERRIDE_GIVEN=0; QUOTE_GIVEN=0; R
 MAX_CTX=""; MAX_GIVEN=0; KEEP_CONTEXT=""; KEEP_GIVEN=0
 HARD_CTX=6  # Tasks one Claude context may take since its last reset; --keep-context stops working here
 RETRY_OF=""; OVERLAP_OK=""; OVERLAP_GIVEN=0
+REQ_IDS=(); REQ_RAW=""; REQ_GIVEN=0; NO_REQUEST=""; NO_REQ_GIVEN=0
 WAVE=1; ATTEMPT=1; FAMILY=""; ORCA=""; FORCE_CL=0; DRY=0; RESEND=0; ACCEPT_GATE=()
 ITEMS=(); PROT=(); ACC=()
 die() { echo "dispatch.sh: $*" >&2; exit 2; }
@@ -103,6 +120,9 @@ while [ $# -gt 0 ]; do
     --attempt) ATTEMPT="${2:-}"; shift 2 ;;
     --retry-of) RETRY_OF="${2:-}"; shift 2 ;;
     --allow-overlap) OVERLAP_OK="${2:-}"; OVERLAP_GIVEN=1; shift 2 ;;
+    --request) REQ_RAW="$REQ_RAW
+${2:-}"; REQ_GIVEN=1; shift; [ $# -eq 0 ] || shift ;;
+    --no-request) NO_REQUEST="${2:-}"; NO_REQ_GIVEN=1; shift 2 ;;
     --family) FAMILY="${2:-}"; shift 2 ;;
     --orca) ORCA="${2:-}"; shift 2 ;;
     --force-checklist) FORCE_CL=1; shift ;;
@@ -115,10 +135,23 @@ while [ $# -gt 0 ]; do
     --role-override) ROLE_OVERRIDE="${2:-}"; ROLE_GIVEN=1; shift 2 ;;
     --max-per-context) MAX_CTX="${2:-}"; MAX_GIVEN=1; shift 2 ;;
     --keep-context) KEEP_CONTEXT="${2:-}"; KEEP_GIVEN=1; shift 2 ;;
-    -h|--help) sed -n '2,68p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,84p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
 done
+
+# ---- request ids: split on commas and on any whitespace, and drop none of them silently ----
+if [ "$REQ_GIVEN" = 1 ]; then
+  while IFS= read -r _r; do [ -z "$_r" ] || REQ_IDS+=("$_r"); done < <(printf '%s' "$REQ_RAW" | python3 -c '
+import re, sys
+for t in re.split(r"[,\s]+", sys.stdin.read()):
+    if t:
+        print(t)')
+  [ ${#REQ_IDS[@]} -gt 0 ] || die "--request needs at least one request id (open ones: orch_state.py request-list <state> --open), or use --no-request \"<reason>\""
+  for _r in "${REQ_IDS[@]}"; do
+    case "$_r" in --*) die "--request got '$_r', which is a flag and not a request id. Write the ids after --request, separated by commas or spaces" ;; esac
+  done
+fi
 
 # ---- resolve ORCA (SKILL.md section 0) and the state file ----
 if [ -z "$ORCA" ]; then
@@ -177,6 +210,33 @@ case "$ATTEMPT" in 1) [ -z "$RETRY_OF" ] || die "--retry-of needs --attempt 2" ;
 if [ "$MAX_GIVEN" = 0 ]; then MAX_CTX="${ORCH_MAX_TASKS_PER_CONTEXT:-3}"; fi
 case "$MAX_CTX" in ''|*[!0-9]*) die "--max-per-context / ORCH_MAX_TASKS_PER_CONTEXT must be an integer from 1 to $HARD_CTX (got '$MAX_CTX')" ;; esac
 { [ "$MAX_CTX" -ge 1 ] && [ "$MAX_CTX" -le "$HARD_CTX" ]; } || die "--max-per-context / ORCH_MAX_TASKS_PER_CONTEXT must be an integer from 1 to $HARD_CTX (got '$MAX_CTX')"
+
+# request ledger: say which of the user's requests this Task serves (only for a Run that has the ledger)
+REQ_JSON=""
+if python3 "$ST" field "$STATE" requests >/dev/null 2>&1; then
+  [ "$NO_REQ_GIVEN" = 0 ] || [ -n "$NO_REQUEST" ] || die "--no-request needs a reason (non-empty)"
+  # a Task already dispatched for a request keeps it: a resend carries the same Request and Screen lines
+  PREV_REQ=""
+  [ -z "$TASK" ] || PREV_REQ="$(python3 "$ST" get "$STATE" "$TASK" request 2>/dev/null || true)"
+  if [ -n "$PREV_REQ" ] && [ "$PREV_REQ" != "[]" ] && [ ${#REQ_IDS[@]} -eq 0 ]; then
+    [ -z "$NO_REQUEST" ] || die "--no-request on $TASK, which was dispatched for request(s) $PREV_REQ: a Task does not stop serving a request. Leave both flags out to keep them, or name the requests with --request"
+    while IFS= read -r _r; do [ -z "$_r" ] || REQ_IDS+=("$_r"); done < <(printf '%s' "$PREV_REQ" | python3 -c '
+import json, sys
+for x in json.load(sys.stdin):
+    print(x)')
+  fi
+  if [ ${#REQ_IDS[@]} -gt 0 ]; then
+    REQ_JSON="$(python3 "$ST" request-check "$STATE" "${REQ_IDS[@]}")" || exit 2
+  elif [ -z "$NO_REQUEST" ]; then
+    die "--request <id>[,<id>...] or --no-request \"<reason>\" is required: name the user request(s) this Task serves. Open ones: python3 $ST request-list $STATE --open. The list is empty when no ask hook runs (Pi, or the hook not installed): add the request yourself with python3 $ST request-add $STATE --text \"<the user's words>\" [--image], then restate it"
+  fi
+fi
+SCREEN_ANY=""
+if [ -n "$REQ_JSON" ]; then
+  SCREEN_ANY="$(printf '%s' "$REQ_JSON" | python3 -c 'import json,sys
+print(next((r.get("screen") or "" for r in json.load(sys.stdin)["requests"] if r.get("screen")), ""))')"
+fi
+
 EXCLUDE=(); [ -z "$TASK" ] || EXCLUDE=(--exclude "$TASK")  # a Task already in the state is not blocked or counted by its own entry
 
 OPEN="$(python3 "$ST" open-dispatches "$STATE" "$TO" ${EXCLUDE[@]+"${EXCLUDE[@]}"})"
@@ -390,10 +450,10 @@ if [ -z "$DISPATCH" ]; then
     upsert "{\"task_id\": $(jstr "$TASK"), \"status\": \"dispatch_failed\", \"spec_hash\": $(jstr "$SPEC_HASH")}"; exit 1; }
   DISPATCH="$(printf '%s' "$out" | python3 "$ST" extract-id dispatch)" || { echo "dispatch.sh: no dispatch id in: $out" >&2; exit 1; }
 fi
-upsert "$(python3 - "$TASK" "$DISPATCH" "$TO" "$AGENT" "$WAVE" "$ATTEMPT" "$SPEC_HASH" "$CHECKLIST" "$REPORT" "$SPEC_COPY" "$PANE" "$AGENT_TITLE" "$(now)" "$GATE_HASH" "$TIER" "$W_MODEL" "$W_EFFORT" "$TIER_OVERRIDE" "$ACCEPTED_QUOTE" "$KEEP_CONTEXT" "$ROLE_OVERRIDE" "$OWN" "$RETRY_OF" "$OVERLAP_OK" ${PROT_ONLY[@]+"${PROT_ONLY[@]}"} <<'PY'
+upsert "$(python3 - "$TASK" "$DISPATCH" "$TO" "$AGENT" "$WAVE" "$ATTEMPT" "$SPEC_HASH" "$CHECKLIST" "$REPORT" "$SPEC_COPY" "$PANE" "$AGENT_TITLE" "$(now)" "$GATE_HASH" "$TIER" "$W_MODEL" "$W_EFFORT" "$TIER_OVERRIDE" "$ACCEPTED_QUOTE" "$KEEP_CONTEXT" "$ROLE_OVERRIDE" "$OWN" "$RETRY_OF" "$OVERLAP_OK" "${REQ_IDS[*]:-}" "$SCREEN_ANY" "$NO_REQUEST" ${PROT_ONLY[@]+"${PROT_ONLY[@]}"} <<'PY'
 import json, sys
-t, d, to, ag, wave, att, h, cl, rep, spec, pane, base, now, gate, tier, model, effort, override, quote, keep, role_override, own, retry_of, overlap_ok = sys.argv[1:25]
-protected = [sys.argv[i + 1] for i in range(25, len(sys.argv) - 1) if sys.argv[i] == "--protected"]
+t, d, to, ag, wave, att, h, cl, rep, spec, pane, base, now, gate, tier, model, effort, override, quote, keep, role_override, own, retry_of, overlap_ok, requests, screen, no_request = sys.argv[1:28]
+protected = [sys.argv[i + 1] for i in range(28, len(sys.argv) - 1) if sys.argv[i] == "--protected"]
 entry = {"task_id": t, "dispatch_id": d, "terminal": to, "agent": ag, "wave": int(wave),
          "attempt": int(att), "status": "dispatched", "started": now, "settled": None,
          "spec_hash": h, "checklist": cl, "report": rep, "spec_path": spec, "pane": pane,
@@ -401,7 +461,8 @@ entry = {"task_id": t, "dispatch_id": d, "terminal": to, "agent": ag, "wave": in
 # optional keys are written only when known, so a --resend without them keeps the earlier values
 for key, val in (("tier", tier), ("model", model), ("effort", effort), ("tier_override", override),
                  ("frontier_quote", quote), ("keep_context", keep), ("role_override", role_override),
-                 ("ownership", own), ("protected", protected), ("retry_of", retry_of), ("overlap_override", overlap_ok)):
+                 ("ownership", own), ("protected", protected), ("retry_of", retry_of), ("overlap_override", overlap_ok),
+                 ("request", requests.split()), ("screen", screen), ("no_request", no_request)):
     if val:
         entry[key] = val
 print(json.dumps(entry))
@@ -411,6 +472,8 @@ PY
 # ---- 5. short brief + send ----
 BRIEF="$STATE_DIR/briefs/$TASK.txt"
 FIRST_ACC="$(python3 -c 'import sys; a=sys.argv[1:]; print(a[1] if len(a)>1 else "")' "${ACC[@]}")"
+[ ${#REQ_IDS[@]} -eq 0 ] || python3 "$ST" request-link "$STATE" "$TASK" "${REQ_IDS[@]}" \
+  || echo "dispatch.sh: WARNING could not link $TASK to the requests" >&2
 cat > "$BRIEF" <<EOF
 Read once if new: .orca/worker-contract.md
 Coordinator: $SELF | Task: $TASK | Dispatch: $DISPATCH | You: $TO
@@ -418,8 +481,23 @@ Checklist: $CHECKLIST
 Report: $REPORT
 Skill: $SKILL
 Finish ONLY: bash $SKILL/scripts/orca-done.sh --from $TO --task $TASK --dispatch $DISPATCH --checklist $CHECKLIST --report $REPORT --expect-spec-hash $SPEC_HASH --summary "…"
+Not done or a question: add --not-done "<the part of the spec you did not do>" and --question "<your question>" to that same line, once per item. A summary line does not reach the coordinator.
 === TASK ===
 Goal: $GOAL
+EOF
+if [ -n "$REQ_JSON" ]; then
+  printf '%s' "$REQ_JSON" | VERIFY_TASK="$IS_VERIFY" python3 -c '
+import json, os, sys
+for r in json.load(sys.stdin)["requests"]:
+    print("Request " + r["id"] + ": " + r["restated"])
+    if r.get("screen"):
+        print("Screen: " + r["screen"] + " - the user\x27s screenshot shows this screen. Change exactly this control "
+              "and check the result on it. Another tab or another control is not the request.")
+        if os.environ.get("VERIFY_TASK") == "1":
+            print("On that screen: open it in the running application, capture it, and compare what you see with "
+                  "the request above.")' >> "$BRIEF"
+fi
+cat >> "$BRIEF" <<EOF
 Change: $CHANGE
 Ownership: $OWN
 Out of scope: $OOS

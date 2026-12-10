@@ -7,8 +7,19 @@
 #   orca-done.sh --from <workerHandle> --task <id> --dispatch <id> --checklist <path> \
 #     [--report <path>] [--subject "..."] [--summary "..."] [--orca <exe>] \
 #     [--outcome succeeded|failed] [--skip-gate] [--allow-protected <path>]... \
-#     [--cwd <repo dir>] [--expect-spec-hash <specHash>] [--fb-nonce <nonce>] [--dry-run]
+#     [--cwd <repo dir>] [--expect-spec-hash <specHash>] [--fb-nonce <nonce>] [--dry-run] \
+#     [--not-done "<text>"]... [--question "<text>"]...
 #
+#   --not-done T      a part of the spec you did not do. --question T a question you still have.
+#                     Both are repeatable, are written to the report (notDone[], questions[]) before
+#                     the gate runs, and do NOT fail your gate. They fail the coordinator's settle.sh
+#                     until a person judged them, so the user hears about them. Saying it only in
+#                     --summary does not: say it here as well.
+#                     This call is your whole statement: the report's notDone[] and questions[]
+#                     become exactly what this line names, and nothing when it names none. So after
+#                     you finish a part you reported open, run orca-done.sh again without it. An
+#                     item you wrote with write-report.py --not-done also lasts only until this
+#                     call, so name it here too.
 #   --expect-spec-hash H  passed through to verify-checklist.py (the brief's Finish line carries
 #                     the coordinator's specHash, so a checklist whose spec was edited fails here too).
 #   --outcome failed  skips the gate and reports honestly which items are not done.
@@ -23,7 +34,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ORCA="${ORCA_CLI_COMMAND:-${ORCA_EXE:-orca}}"
 W=""; TASK=""; DISPATCH=""; CHECKLIST=""; REPORT=""; SUBJECT=""; SUMMARY=""
 OUTCOME="succeeded"; SKIP_GATE=0; FB=""; DRY=0; CWD=""; SPEC_HASH=""
-ALLOW=()
+ALLOW=(); NOTES=()
 die() { echo "orca-done.sh: $*" >&2; exit 2; }
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -42,7 +53,9 @@ while [ $# -gt 0 ]; do
     --expect-spec-hash) SPEC_HASH="${2:-}"; shift 2 ;;
     --fb-nonce) FB="${2:-}"; shift 2 ;;
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+    --not-done) NOTES+=("--not-done" "${2:-}"); shift 2 ;;
+    --question) NOTES+=("--question" "${2:-}"); shift 2 ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
 done
@@ -53,6 +66,19 @@ case "$OUTCOME" in succeeded|failed) ;; *) die "--outcome must be succeeded or f
 if [ -z "$FB" ]; then
   [ -n "$W" ] || die "--from <worker handle> is required (your \$ORCA_TERMINAL_HANDLE)"
   [ -n "$DISPATCH" ] || die "--dispatch is required"
+fi
+
+# What you did not do, and what you still ask, go into the report before the gate: they never fail it.
+# This call states every open item, so the lists are rewritten from this line and not added to.
+RP="$REPORT"
+case "$RP" in "") RP="${CWD:-.}/.orca/tasks/$TASK/report.json" ;; /*) ;; *) RP="${CWD:-.}/$RP" ;; esac
+if [ ${#NOTES[@]} -gt 0 ] || [ -f "$RP" ]; then
+  rp=(); [ -z "$REPORT" ] || rp=(--report "$REPORT")
+  dp=(); [ -z "$DISPATCH" ] || dp=(--dispatch "$DISPATCH")
+  ( [ -z "$CWD" ] || cd "$CWD" || exit 2
+    python3 "$HERE/write-report.py" --task "$TASK" ${dp[@]+"${dp[@]}"} ${rp[@]+"${rp[@]}"} --replace-open \
+      ${NOTES[@]+"${NOTES[@]}"} >/dev/null ) \
+    || die "could not record --not-done/--question in the report (${REPORT:-.orca/tasks/$TASK/report.json})"
 fi
 
 GATE="passed"

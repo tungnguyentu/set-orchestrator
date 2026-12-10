@@ -10,6 +10,9 @@
 # It never fails the session. Read from the state file: run_id, pane_path, the roster (title,
 # agent, model, effort, handle of each worker, so the session still knows its workers) and the
 # dispatches still awaiting settlement (status dispatched or active: task id, worker, tier).
+# Then the open requests of the user and the questions they have not answered (requests[] and
+# questions[], written by orchestrator-ask-hook.sh), which a compaction summary turns into "done".
+# The newest open request comes first, then the oldest ones, 5 in all with the count of the rest.
 # Then the closing rules a compaction summary tends to lose, the exact worklog.py search command
 # (absolute path, so it survives without the skill text) and the last Tasks of the pane with their
 # results (worklog.py recent), so the session still knows what it already did. Before those, the
@@ -88,6 +91,14 @@ try:
                  f"python3 '{here}/worklog.py' search <words> --state '{clean(path)}'  "
                  "(then `show <task id>` and the report). Search the code with the GitNexus or Serena tools "
                  "when this session has them, else `git log` and grep. Ask the user only when those are silent.")
+    try:  # the requests the user is still owed, and the questions they never answered
+        sys.path.insert(0, here)
+        import orch_state
+        newest = [r.get("id") for r in st.get("requests") or []
+                  if isinstance(r, dict) and r.get("status") in orch_state.OPEN_REQUEST_STATUSES]
+        lines += orch_state.ledger_lines(st, path, here, focus=newest[-1] if newest else None)
+    except Exception:
+        pass
     lines.append("Decisions: when the user removes, hides or settles a feature, screen, column or text, add one dated "
                  "line with their words to this project's memory (MEMORY.md and its files) in the same turn, even "
                  "though a commit holds the change. That file is in your context in every session; your history is not.")

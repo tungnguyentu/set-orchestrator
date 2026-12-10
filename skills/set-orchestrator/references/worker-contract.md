@@ -41,6 +41,8 @@ You are an Orca worker. The coordinator cannot see this screen, so a question or
 ## Rules
 
 - An unclear point, or a decision the brief does not cover: `ask` and wait. Do not guess. Do not open a local question dialog.
+- A part of the spec you did not do, or a question you still have, goes in `--not-done "<text>"` or `--question "<text>"` of `orca-done.sh`. Both are repeatable. Writing it only in the summary does not reach the user, because nothing stops on a summary.
+- Your last `orca-done.sh` call is your whole statement. The report keeps exactly the `--not-done` and `--question` items of that line, and none when the line names none. So when you finish a part you reported open, run `orca-done.sh` again and leave it out. An item you added with `write-report.py --not-done` also lasts only until that call, so name it on the `orca-done.sh` line as well.
 - Edit only the brief's Ownership paths. Leave Out of scope untouched. Never edit, skip, delete or weaken tests, fixtures, snapshots or CI config to make acceptance pass.
 - Git: commit unless the brief says no commit. Never push or deploy. Never `git add -A`. Stay on the stated branch.
 - Subagents you start: set their model explicitly. Search and log reading go to a small model. Keep decisions and edits yourself.
