@@ -47,8 +47,9 @@
   orch_state.py request-close STATE ID... (--done TEXT | --partial TEXT | --no-work TEXT) [--evidence TEXT]
                                                  all ids are written or none (exit 2). --done is refused while a
                                                  Task of the request, or a Task one of them retries, is dispatched
-                                                 or active, and while a settled Task left not-done items that
-                                                 nothing resolved. Abandoned and dispatch_failed Tasks are not open
+                                                 or active, and while a settled Task left not-done items, open
+                                                 questions or prose gaps that nothing resolved.
+                                                 Abandoned and dispatch_failed Tasks are not open
                                                  work: they neither block nor count. With no settled Task, --done
                                                  needs --evidence "<what a reader can check>". --partial and
                                                  --no-work are refused while a Task of the request is still running.
@@ -68,7 +69,21 @@
   orch_state.py question-close STATE ID... (--answer TEXT | --withdrawn TEXT)
   orch_state.py question-list STATE [--open]     one line per question
   orch_state.py ledger STATE [--scripts DIR]     the open requests and questions as the hooks print them
-  orch_state.py extract-id KIND < orca.json     print result.<KIND>.id (KIND = task | dispatch)
+  orch_state.py on-write STATE JSON             merge on.sh's top-level keys into the state file and print
+                                                {"resumed", "path", "roster"}. dispatches[], requests[],
+                                                questions[], opened[], autocompact[], gate, frontier_accepted,
+                                                context_resets and started are never overwritten, and roster[]
+                                                is merged by handle so model, effort and role survive. A
+                                                missing file is created
+  orch_state.py slow-acceptance STATE           print one line when one of the last 5 settled Tasks that is not
+                                                verify-* ran an acceptance command for more than 60 seconds
+                                                (ORCH_SLOW_ACCEPTANCE_SEC changes the limit); else nothing
+  orch_state.py request-stats STATE             print JSON: counts per status, the share closed as no_work,
+                                                median words of no_work requests against the others, how many
+                                                requests were opened while a question was open and then closed
+                                                as no_work, and the median minutes a request stays open. It
+                                                reads the ledger and changes nothing in it
+  orch_state.py extract-id KIND < orca.json     print result.<KIND>.id (KIND = task | dispatch | run)
   orch_state.py parse-done-when SPEC_FILE        print the numbered Done-when items, one per line
   orch_state.py gate-snapshot STATE SCRIPTS_DIR [--accept-gate-change]
                                                  freeze the gate scripts into <state dir>/gate/<hash>/
@@ -500,14 +515,18 @@ def last_attempt(state, task_id):
 
 
 def unresolved_items(state, task_id, entry, seen=None):
-    """Not-done items or worker questions of a settled Task that nothing resolved yet.
+    """Not-done items, worker questions or prose gaps of a settled Task that nothing resolved yet.
 
+    A gap the worker wrote only in prose (verify.summary_flags) counts exactly like a not-done item,
+    or a request could be closed as done while the Task that does the rest is still running.
     An accepted partial resolves them. A follow-up Task resolves them only once that Task is itself
     settled and clean, because an active follow-up is still work the user was promised. A follow-up
     that failed and was retried is judged by its last attempt, so a settled retry resolves them too."""
     seen = seen if seen is not None else set()
     v = entry.get("verify") or {}
-    items = list(v.get("not_done") or []) + list(v.get("worker_questions") or [])
+    flags = [str(f.get("sentence") or f) if isinstance(f, dict) else str(f)
+             for f in (v.get("summary_flags") or []) if f]
+    items = list(v.get("not_done") or []) + list(v.get("worker_questions") or []) + flags
     if not items or v.get("partial_accepted"):
         return []
     follow = v.get("follow_up")
@@ -596,7 +615,8 @@ def request_close(path, ids, status, note, evidence=None):
             if str(r.get("note") or "").strip():  # a partial already told the user what was missing
                 r.setdefault("history", []).append({"at": now_ts(), "status": r.get("status"),
                                                     "note": r.get("note"), "reason": f"closed as {status}"})
-            r.update({"status": status, "note": " ".join(str(note).split())})
+            # closed_at is read only by request-stats; nothing in the ledger decides on it
+            r.update({"status": status, "note": " ".join(str(note).split()), "closed_at": now_ts()})
             if str(evidence or "").strip():
                 r["evidence"] = " ".join(str(evidence).split())
             hit.append(r.get("id"))
@@ -625,7 +645,7 @@ def request_reopen(path, ids, reason):
         for r in chosen:
             r.setdefault("history", []).append({"at": now_ts(), "status": r.get("status"), "note": r.get("note"),
                                                 "reason": " ".join(str(reason).split())})
-            r.update({"status": "open", "note": None})
+            r.update({"status": "open", "note": None, "closed_at": None})
             hit.append(r.get("id"))
     locked_update(path, mutate)
     return hit
@@ -649,7 +669,7 @@ def question_close(path, ids, status, note):
                 raise ValueError(f"no question {qid} (see: orch_state.py question-list {path}); nothing was closed")
             chosen.append(q)
         for q in chosen:
-            q.update({"status": status, "note": " ".join(str(note).split())})
+            q.update({"status": status, "note": " ".join(str(note).split()), "closed_at": now_ts()})
             hit.append(q.get("id"))
         state["questions"] = prune_closed(state.get("questions") or [], ("open",))
     locked_update(path, mutate)
@@ -761,6 +781,185 @@ def ledger_lines(state, state_path, scripts_dir, limit=5, focus=None, recorded=F
     return lines
 
 
+# ---- the state file at `on` -------------------------------------------------------------------
+# Keys on.sh must never overwrite: they are the Run's memory, not its setup. A second `on` in one
+# pane, or an `on` after a compaction, has to leave them exactly as they are.
+ON_KEEP = ("dispatches", "requests", "questions", "opened", "autocompact", "gate", "frontier_accepted",
+           "context_resets", "started")
+
+
+def on_write(path, patch):
+    """Merge on.sh's top-level keys into the state file. Returns {"resumed", "path", "roster"}.
+
+    Everything in ON_KEEP survives, and roster[] is merged by handle, so a worker's model, effort
+    and role are not lost when the roster is listed again. A missing file is created."""
+    out = {"resumed": os.path.isfile(path), "path": os.path.abspath(path)}
+    if not out["resumed"]:
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"started": now_ts(), "dispatches": [], "requests": [], "questions": [],
+                       "opened": [], "autocompact": []}, f)
+
+    def mutate(state):
+        old = {r.get("handle"): r for r in state.get("roster") or [] if isinstance(r, dict)}
+        for key, val in patch.items():
+            if key in ON_KEEP or key == "roster":
+                continue
+            if val not in (None, ""):
+                state[key] = val
+        merged = []
+        for row in patch.get("roster") or []:
+            kept = dict(old.get(row.get("handle")) or {})
+            kept.update({k: v for k, v in row.items() if v not in (None, "")})
+            merged.append(kept)
+        if merged or patch.get("roster") is not None:
+            state["roster"] = merged
+        for key, empty in (("dispatches", []), ("requests", []), ("questions", []),
+                           ("opened", []), ("autocompact", [])):
+            state.setdefault(key, empty)
+        state.setdefault("started", now_ts())
+        out["roster"] = len(state.get("roster") or [])
+    locked_update(path, mutate)
+    return out
+
+
+# ---- acceptance that runs too long -------------------------------------------------------------
+SLOW_ACCEPTANCE_SEC = 60  # an implement Task's acceptance runs three times per Task
+SLOW_WINDOW = 5           # how many settled Tasks back the prompt hook looks
+
+
+def task_title(entry):
+    """The Task's own title. The entry's `title` is the tab name, "<worker> · <task title>"."""
+    t = str((entry or {}).get("task_title") or "")
+    if t:
+        return t
+    tab = str((entry or {}).get("title") or "")
+    return tab.split(" · ", 1)[1] if " · " in tab else tab
+
+
+def is_verify_title(title):
+    """True for a verify Task: the title starts with verify-, in any case.
+
+    The one place that decides it, for settle.sh and for slow_acceptance alike. The value may be a
+    tab name that carries the worker in front ("claude-1 · verify-ui"), so the part after the first
+    " · " counts too. A Task title that itself holds " · " ("verify-ui · second tab") still wins on
+    its own first word."""
+    t = str(title or "").strip()
+    if t.lower().startswith("verify-"):
+        return True
+    return " · " in t and t.split(" · ", 1)[1].strip().lower().startswith("verify-")
+
+
+def slow_acceptance(state, limit=None, window=SLOW_WINDOW):
+    """(task id, command, seconds) of the slowest acceptance over the limit, or None.
+
+    Only the last `window` settled Tasks whose title is not verify-* are looked at, because a
+    verify Task is allowed to run the whole suite."""
+    limit = SLOW_ACCEPTANCE_SEC if limit is None else limit
+    rows = [d for d in state.get("dispatches") or []
+            if isinstance(d, dict) and d.get("status") == "settled"
+            and not is_verify_title(task_title(d))]
+    rows.sort(key=lambda d: parse_ts(d.get("settled")) or datetime.datetime.min.replace(
+        tzinfo=datetime.timezone.utc))
+    worst = None
+    for d in rows[-window:]:
+        for a in ((d.get("verify") or {}).get("acceptance") or []):
+            try:
+                secs = float(a.get("durationSec"))
+            except (TypeError, ValueError):
+                continue
+            if secs > limit and (worst is None or secs > worst[2]):
+                worst = (str(d.get("task_id")), str(a.get("command") or ""), secs)
+    return worst
+
+
+def slow_acceptance_line(state, limit=None):
+    """The one line the prompt hook prints, or '' when the last settled Tasks were fast."""
+    worst = slow_acceptance(state, limit)
+    if not worst:
+        return ""
+    task, cmd, secs = worst
+    return (f"Slow acceptance: Task {task} ran \"{one_line(cmd, 80)}\" for {secs:.0f}s, over the "
+            f"{int(SLOW_ACCEPTANCE_SEC if limit is None else limit)}s limit. The gate runs it three times per "
+            "Task, so this costs minutes every time. Put only the tests of the touched modules in the "
+            "acceptance of an implement Task. The whole suite goes to verify-regression-<run>, the last "
+            "Task of the Run.")
+
+
+# ---- what the request ledger costs -------------------------------------------------------------
+def median(values):
+    s = sorted(values)
+    if not s:
+        return None
+    mid = len(s) // 2
+    return float(s[mid]) if len(s) % 2 else (s[mid - 1] + s[mid]) / 2.0
+
+
+def word_count(text):
+    return len(str(text or "").split())
+
+
+def question_open_at(questions, when):
+    """True when at least one question was open at that moment.
+
+    A question closed before closed_at existed is read as open until now, which can only raise the
+    count. Such entries are reported separately as questionsWithoutCloseTime."""
+    for q in questions:
+        if not isinstance(q, dict):
+            continue
+        asked = parse_ts(q.get("at"))
+        if asked is None or when is None or asked > when:
+            continue
+        closed = parse_ts(q.get("closed_at"))
+        if q.get("status") == "open" or closed is None or closed > when:
+            return True
+    return False
+
+
+def request_stats(state):
+    """How much of the ledger is noise: counts, no_work share, word counts, open minutes.
+
+    Measurement only. Nothing here changes the ledger or what it enforces."""
+    reqs = [r for r in state.get("requests") or [] if isinstance(r, dict)]
+    qs = [q for q in state.get("questions") or [] if isinstance(q, dict)]
+    now = parse_ts(now_ts())
+    counts = {s: 0 for s in REQUEST_STATUSES}
+    no_work_words, other_words, minutes = [], [], []
+    unknown_close, opened_with_question, no_work_with_question = 0, 0, 0
+    for r in reqs:
+        status = str(r.get("status") or "open")
+        counts[status] = counts.get(status, 0) + 1
+        (no_work_words if status == "no_work" else other_words).append(word_count(r.get("text")))
+        opened = parse_ts(r.get("at"))
+        if question_open_at(qs, opened):
+            opened_with_question += 1
+            if status == "no_work":
+                no_work_with_question += 1
+        closed = parse_ts(r.get("closed_at"))
+        end = now if status in OPEN_REQUEST_STATUSES else closed
+        if opened is None or end is None:
+            unknown_close += 1
+        else:
+            minutes.append(max(0.0, (end - opened).total_seconds() / 60.0))
+    total = len(reqs)
+    return {
+        "total": total,
+        "counts": counts,
+        "noWorkShare": round(counts.get("no_work", 0) / total, 3) if total else None,
+        "medianWordsNoWork": median(no_work_words),
+        "medianWordsOther": median(other_words),
+        "openedWhileQuestionOpen": opened_with_question,
+        "noWorkOpenedWhileQuestionOpen": no_work_with_question,
+        "openMinutesMedian": round(median(minutes), 1) if minutes else None,
+        "openMinutesSamples": len(minutes),
+        "openMinutesUnknown": unknown_close,
+        "questionsWithoutCloseTime": sum(1 for q in qs if q.get("status") != "open"
+                                         and not q.get("closed_at")),
+        "note": (f"Only the last {CLOSED_KEPT} closed requests are kept, so an older Run is not counted. "
+                 "A request closed before closed_at existed counts in openMinutesUnknown."),
+    }
+
+
 # ---- gate snapshot ---------------------------------------------------------------------------
 # Workers run as the same OS user in bypass mode, so they can edit this skill's scripts. The
 # coordinator therefore freezes the gate scripts once (trust on first use, at the first
@@ -768,7 +967,8 @@ def ledger_lines(state, state_path, scripts_dir, limit=5, focus=None, recorded=F
 # settle.sh / verify-checklist.py from that copy, and at every settle compares (a) the copy with
 # its own hash and (b) the skill directory with the copy. Any difference fails the Task.
 GATE_FILES = ("verify-checklist.py", "checklist_spec.py", "orch_state.py", "settle.sh", "dispatch.sh",
-              "orca-done.sh", "mark-item.py", "write-report.py", "init-checklist.py", "scope-check.py", "worklog.py")
+              "orca-done.sh", "mark-item.py", "write-report.py", "init-checklist.py", "scope-check.py",
+              "worklog.py", "report_flags.py")
 
 
 def file_sha(path):
@@ -854,7 +1054,7 @@ def gate_check(state_path, h, allow_source_change=False):
 
 
 def extract_id(obj, kind):
-    """Find the id of a task or dispatch in an Orca --json result, tolerating shape changes."""
+    """Find the id of a task, dispatch or run in an Orca --json result, tolerating shape changes."""
     res = obj.get("result", obj) if isinstance(obj, dict) else obj
     if isinstance(res, dict):
         sub = res.get(kind)
@@ -863,7 +1063,7 @@ def extract_id(obj, kind):
         for k in (f"{kind}Id", f"{kind}_id"):
             if res.get(k):
                 return res[k]
-    prefixes = {"task": ("task_",), "dispatch": ("ctx_", "dispatch_", "dsp_")}[kind]
+    prefixes = {"task": ("task_",), "dispatch": ("ctx_", "dispatch_", "dsp_"), "run": ("run_",)}[kind]
 
     def walk(o):
         if isinstance(o, dict):
@@ -1119,6 +1319,27 @@ def main(argv):
     if cmd in ("request-add", "request-restate", "request-close", "request-reopen", "request-list",
                "request-check", "request-link", "question-add", "question-close", "question-list", "ledger"):
         return ledger_main(cmd, argv)
+    if cmd == "on-write":
+        try:
+            patch = json.loads(argv[3])
+        except (IndexError, ValueError) as e:
+            print(f"on-write: a JSON object of the top-level keys is required ({e})", file=sys.stderr)
+            return 2
+        print(json.dumps(on_write(argv[2], patch), ensure_ascii=False))
+        return 0
+    if cmd == "slow-acceptance":
+        limit = os.environ.get("ORCH_SLOW_ACCEPTANCE_SEC")
+        try:
+            limit = float(limit) if limit else None
+        except ValueError:
+            limit = None
+        line = slow_acceptance_line(load(argv[2]), limit)
+        if line:
+            print(line)
+        return 0
+    if cmd == "request-stats":
+        print(json.dumps(request_stats(load(argv[2])), ensure_ascii=False, indent=1))
+        return 0
     if cmd == "follow-up-check":
         err = follow_up_error(load(argv[2]), argv[3], argv[4])
         if err:

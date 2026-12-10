@@ -3,7 +3,7 @@
 
 Usage:
   clean-worktrees.py --pane <repo or worktree dir> [--base <branch>]... [--state <state file>]
-                     [--dry-run] [--brief]
+                     [--dry-run] [--brief] [--detached]
 
 A worktree is removed (git worktree remove, then git branch -d) only when ALL of these hold:
   - it is not the main checkout and not the pane itself
@@ -21,9 +21,20 @@ A worktree is removed (git worktree remove, then git branch -d) only when ALL of
     worktrees: removing the target would break the other one)
 Nothing is forced: no --force, no branch -D. A removal that git refuses is reported and kept.
 
+--detached also removes a worktree that is on no branch, such as an old deploy checkout under /tmp.
+Without the flag such a worktree is always kept, which is the behaviour this script had. With it,
+the worktree goes only when ALL of these hold: its HEAD is an ancestor of a base branch, it is
+clean, no bisect, rebase, merge, cherry-pick or revert is in progress in it, no open Task names it,
+no other worktree links into it, and no running process has its current directory inside it. That
+last check uses /proc where it exists and `lsof` otherwise. A sandbox hands `lsof` only the caller's
+own family and reports no error, so the listing counts only when it also holds a process of this
+user that is neither an ancestor nor a descendant of this one. Without that proof the worktree is
+kept and the reason says to rerun outside the sandbox. There is no branch to delete.
+
 Output: JSON {"bases", "removed": [{path, branch, merged_into}], "kept": [{path, branch, reason}]}.
 --brief prints one line and only when a merged worktree can be removed (for the hooks), with
---dry-run implied. Exit 0, or 2 for bad input.
+--dry-run implied. The --brief line never counts a detached worktree, because removing one is a
+decision the user makes with --detached and not a reminder. Exit 0, or 2 for bad input.
 """
 import argparse, json, os, subprocess, sys
 
@@ -96,6 +107,90 @@ def links_into(target, others):
     return ""
 
 
+def process_cwds():
+    """[(pid, ppid, uid, cwd)] of the running processes, or None when they cannot be listed here."""
+    if os.path.isdir("/proc"):
+        rows = []
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                with open(os.path.join("/proc", name, "stat"), encoding="utf-8", errors="replace") as f:
+                    ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+                uid = os.stat(os.path.join("/proc", name)).st_uid
+                cwd = os.path.realpath(os.readlink(os.path.join("/proc", name, "cwd")))
+            except (OSError, ValueError, IndexError):
+                continue
+            rows.append((int(name), ppid, uid, cwd))
+        return rows or None
+    try:
+        r = subprocess.run(["lsof", "-a", "-d", "cwd", "-F", "pRun"], capture_output=True, text=True, timeout=30)
+    except Exception:
+        return None
+    rows, pid, ppid, uid = [], None, None, None
+    for line in (r.stdout or "").splitlines():
+        tag, value = line[:1], line[1:]
+        if tag == "p" and value.isdigit():
+            pid, ppid, uid = int(value), None, None
+        elif tag == "R" and value.lstrip("-").isdigit():
+            ppid = int(value)
+        elif tag == "u" and value.isdigit():
+            uid = int(value)
+        elif tag == "n" and pid is not None:
+            rows.append((pid, ppid if ppid is not None else 0, uid if uid is not None else -1,
+                         os.path.realpath(value)))
+    return rows or None
+
+
+def sees_other_processes(listing):
+    """True when the listing holds a process of this user outside this process's own family.
+
+    A sandbox hands lsof only the caller's own family and reports no error, so a listing that shows
+    this process proves nothing. Only a stranger in it proves that the question can be answered."""
+    if not listing:
+        return False
+    me, uid = os.getpid(), os.getuid()
+    parent = {}
+    for pid, ppid, _, _ in listing:
+        parent.setdefault(pid, ppid)
+    if me not in parent:
+        return False
+    family, cur = set(), me
+    while cur and cur not in family:
+        family.add(cur)
+        cur = parent.get(cur, 0)
+    grew = True
+    while grew:
+        grew = False
+        for pid, ppid, _, _ in listing:
+            if ppid in family and pid not in family:
+                family.add(pid)
+                grew = True
+    return any(pid not in family and u == uid for pid, _, u, _ in listing)
+
+
+def works_inside(path, listing):
+    """True, False, or None when the listing cannot be trusted to answer it."""
+    if not sees_other_processes(listing):
+        return None
+    target = os.path.realpath(path)
+    return any(cwd == target or cwd.startswith(target + os.sep) for _, _, _, cwd in listing)
+
+
+# A worktree in the middle of one of these holds work that only the person who started it can finish
+IN_PROGRESS = ("BISECT_LOG", "rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD",
+               "REVERT_HEAD")
+
+
+def git_op_in_progress(path):
+    """The name of the git operation this worktree is in the middle of, or ''."""
+    for name in IN_PROGRESS:
+        rc, out, _ = git(path, "rev-parse", "--git-path", name)
+        if rc == 0 and out and os.path.exists(out if os.path.isabs(out) else os.path.join(path, out)):
+            return name
+    return ""
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pane", required=True)
@@ -103,8 +198,11 @@ def main():
     ap.add_argument("--state")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--brief", action="store_true")
+    ap.add_argument("--detached", action="store_true",
+                    help="also remove a clean, unused worktree that is on no branch and whose HEAD is merged")
     a = ap.parse_args()
     dry = a.dry_run or a.brief
+    detached = a.detached and not a.brief  # the --brief line never counts a detached worktree
 
     rows = worktrees(a.pane)
     if not rows:
@@ -136,6 +234,22 @@ def main():
     def keep(w, reason):
         out["kept"].append({"path": w["path"], "branch": w.get("branch"), "reason": reason})
 
+    listing = process_cwds() if detached else None
+
+    def in_use(path, real):
+        """The reason this worktree is still in use, or '' when nothing holds it."""
+        if busy and (path in busy or real in busy):
+            return "an open Task names it"
+        if git(path, "status", "--porcelain")[1]:
+            return "has modified or untracked files"
+        link = links_into(path, [r["path"] for r in rows if r["path"] != path])
+        if link:
+            return f"{link} is a symbolic link into it"
+        op = git_op_in_progress(path)
+        if op:
+            return f"a git operation is in progress in it ({op})"
+        return ""
+
     for w in rows[1:]:
         path, branch = w["path"], w.get("branch")
         real = os.path.realpath(path)
@@ -143,8 +257,33 @@ def main():
             keep(w, "this is the pane")
         elif w.get("bare") or w.get("locked"):
             keep(w, "locked or bare")
+        elif not branch and not detached:
+            keep(w, "detached HEAD: pass --detached to consider it")
         elif not branch:
-            keep(w, "detached HEAD: no branch to check")
+            head = w.get("head") or ""
+            into = next((b for b in bases if head and git(a.pane, "merge-base", "--is-ancestor", head, b)[0] == 0), "")
+            busy_reason = in_use(path, real)
+            if not os.path.isdir(path):
+                keep(w, "directory is gone: run git worktree prune")
+            elif not into:
+                keep(w, f"detached HEAD is not merged into {' or '.join(bases)}")
+            elif busy_reason:
+                keep(w, busy_reason)
+            else:
+                inside = works_inside(path, listing)
+                if inside is None:
+                    keep(w, "the process listing is limited to this process family (a sandbox), so a "
+                            "process working in it would not show: rerun outside the sandbox")
+                elif inside:
+                    keep(w, "a running process has its current directory inside it")
+                elif dry:
+                    out["removed"].append({"path": path, "branch": None, "merged_into": into, "dry_run": True})
+                else:
+                    rc, _, err = git(a.pane, "worktree", "remove", path)
+                    if rc != 0:
+                        keep(w, "git worktree remove refused: " + err[:200])
+                    else:
+                        out["removed"].append({"path": path, "branch": None, "merged_into": into})
         elif branch in bases:
             keep(w, "it is on a base branch")
         elif not os.path.isdir(path):

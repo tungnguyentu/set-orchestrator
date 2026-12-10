@@ -529,6 +529,8 @@ fi
 # ---- 6. tab title + state ----
 TAB="$(python3 -c 'import sys; s=f"{sys.argv[1]} · {sys.argv[2]}"; print(s if len(s)<=40 else s[:39]+"…")' "$AGENT_TITLE" "$TITLE")"
 "$ORCA" terminal rename --terminal "$TO" --title "$TAB" --json >/dev/null 2>&1 || echo "dispatch.sh: WARNING rename failed for $TO" >&2
-upsert "{\"task_id\": $(jstr "$TASK"), \"status\": \"active\", \"title\": $(jstr "$TAB")}"
+# title is the tab name; task_title is the Task's own title, which settle.sh reads to tell a
+# verify- Task (its acceptance may be the whole suite) from an implement Task (it may not).
+upsert "{\"task_id\": $(jstr "$TASK"), \"status\": \"active\", \"title\": $(jstr "$TAB"), \"task_title\": $(jstr "$TITLE")}"
 python3 -c 'import json,sys; print(json.dumps(dict(zip(["ok","taskId","dispatchId","terminal","specHash","checklist","report","brief","state","gateHash","settle"],[True]+sys.argv[1:]))))' \
   "$TASK" "$DISPATCH" "$TO" "$SPEC_HASH" "$CHECKLIST" "$REPORT" "$BRIEF" "$STATE" "$GATE_HASH" "$GATE_SETTLE"

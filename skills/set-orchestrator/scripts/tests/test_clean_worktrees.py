@@ -142,6 +142,100 @@ class TestCleanWorktrees(unittest.TestCase):
         self.assertFalse(os.path.exists(path))
         self.assertIn("task/pushed", self.branches())  # git keeps a branch that local main does not hold
 
+    def detached(self, name, merged=True):
+        """A worktree on no branch, like an old deploy checkout."""
+        path = os.path.join(self.tmp, "wt", name)
+        if merged:
+            ref = sh(self.repo, "git", "rev-parse", "HEAD")
+        else:
+            sh(self.repo, "git", "worktree", "add", "-q", "-b", "side/" + name, path + "-tmp")
+            self.commit(path + "-tmp", name + ".txt", name)
+            ref = sh(path + "-tmp", "git", "rev-parse", "HEAD")
+            sh(self.repo, "git", "worktree", "remove", path + "-tmp")
+        sh(self.repo, "git", "worktree", "add", "-q", "--detach", path, ref)
+        return path
+
+    def test_a_detached_worktree_is_kept_without_the_flag(self):
+        path = self.detached("deploy")
+        removed, kept = self.result()
+        self.assertEqual(removed, [])
+        self.assertIn("--detached", kept["deploy"])
+        self.assertTrue(os.path.isdir(path))
+
+    def test_a_merged_clean_unused_detached_worktree_goes_with_the_flag(self):
+        path = self.detached("deploy")
+        removed, kept = self.result("--detached")
+        self.assertEqual(removed, ["deploy"], kept)
+        self.assertFalse(os.path.exists(path))
+
+    def test_an_unmerged_detached_worktree_is_kept(self):
+        self.detached("ahead", merged=False)
+        removed, kept = self.result("--detached")
+        self.assertEqual(removed, [])
+        self.assertIn("detached HEAD is not merged", kept["ahead"])
+
+    def test_a_dirty_or_named_or_linked_detached_worktree_is_kept(self):
+        dirty = self.detached("dirty")
+        with open(os.path.join(dirty, "new.txt"), "w") as f:
+            f.write("not committed")
+        named = self.detached("named")
+        state = self.state({"task_id": "t1", "status": "active", "ownership": named})
+        removed, kept = self.result("--detached", "--state", state)
+        self.assertEqual(removed, [])
+        self.assertIn("modified or untracked", kept["dirty"])
+        self.assertEqual(kept["named"], "an open Task names it")
+
+    def test_a_process_working_inside_a_detached_worktree_keeps_it(self):
+        path = self.detached("inuse")
+        r = subprocess.run([sys.executable, CLEAN, "--pane", self.repo, "--detached", "--dry-run"],
+                           cwd=path, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.loads(r.stdout)
+        kept = {os.path.basename(x["path"]): x["reason"] for x in d["kept"]}
+        self.assertEqual(d["removed"], [])
+        self.assertIn("inuse", kept)
+        self.assertTrue("process" in kept["inuse"] or "cannot tell" in kept["inuse"], kept["inuse"])
+
+    def test_a_listing_that_shows_only_this_process_family_keeps_every_detached_worktree(self):
+        """A sandbox hands lsof the caller's own family and no error, which is not an answer."""
+        path = self.detached("deploy")
+        fake = os.path.join(self.tmp, "bin")
+        os.makedirs(fake)
+        with open(os.path.join(fake, "lsof"), "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\n"
+                    'printf "p$PPID\\nR1\\nu%s\\nfcwd\\nn/\\n" "$(id -u)"\n')
+        os.chmod(os.path.join(fake, "lsof"), 0o755)
+        env = dict(os.environ, PATH=fake + os.pathsep + os.environ["PATH"])
+        r = subprocess.run([sys.executable, CLEAN, "--pane", self.repo, "--detached"],
+                           capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.loads(r.stdout)
+        kept = {os.path.basename(x["path"]): x["reason"] for x in d["kept"]}
+        self.assertEqual(d["removed"], [], d)
+        self.assertIn("sandbox", kept["deploy"])
+        self.assertIn("rerun outside", kept["deploy"])
+        self.assertTrue(os.path.isdir(path))
+
+    def test_a_detached_worktree_in_the_middle_of_a_git_operation_is_kept(self):
+        head = sh(self.repo, "git", "rev-parse", "HEAD")
+        self.commit(self.repo, "b.txt", "two")
+        bisect = self.detached("bisecting")
+        sh(bisect, "git", "bisect", "start", "HEAD", head)
+        merging = self.detached("merging")
+        with open(sh(merging, "git", "rev-parse", "--git-path", "MERGE_HEAD"), "w") as f:
+            f.write(head + "\n")
+        removed, kept = self.result("--detached")
+        self.assertEqual(removed, [], kept)
+        self.assertIn("git operation is in progress", kept["bisecting"])
+        self.assertIn("MERGE_HEAD", kept["merging"])
+
+    def test_the_brief_line_never_counts_a_detached_worktree(self):
+        self.detached("deploy")
+        self.assertEqual(self.clean("--brief", "--detached").stdout, "")
+        self.worktree("done")
+        out = self.clean("--brief", "--detached").stdout.strip()
+        self.assertIn("1 worktree(s) are merged", out)
+
     def test_an_explicit_base_must_exist(self):
         self.assertEqual(self.clean("--base", "nope").returncode, 2)
 

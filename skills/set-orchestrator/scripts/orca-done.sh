@@ -13,8 +13,12 @@
 #   --not-done T      a part of the spec you did not do. --question T a question you still have.
 #                     Both are repeatable, are written to the report (notDone[], questions[]) before
 #                     the gate runs, and do NOT fail your gate. They fail the coordinator's settle.sh
-#                     until a person judged them, so the user hears about them. Saying it only in
-#                     --summary does not: say it here as well.
+#                     until a person judged them, so the user hears about them. --summary also goes
+#                     into the report, as its own field doneSummary, and settle.sh reads it for
+#                     phrases that say a part was left out, so prose is no longer a way around the
+#                     gate. Every call that gives --summary writes doneSummary over, so a gap you
+#                     have since closed stops stopping the Task. Say it here as well, because this
+#                     line names exactly what is open.
 #                     This call is your whole statement: the report's notDone[] and questions[]
 #                     become exactly what this line names, and nothing when it names none. So after
 #                     you finish a part you reported open, run orca-done.sh again without it. An
@@ -55,7 +59,7 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY=1; shift ;;
     --not-done) NOTES+=("--not-done" "${2:-}"); shift 2 ;;
     --question) NOTES+=("--question" "${2:-}"); shift 2 ;;
-    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
 done
@@ -72,12 +76,17 @@ fi
 # This call states every open item, so the lists are rewritten from this line and not added to.
 RP="$REPORT"
 case "$RP" in "") RP="${CWD:-.}/.orca/tasks/$TASK/report.json" ;; /*) ;; *) RP="${CWD:-.}/$RP" ;; esac
-if [ ${#NOTES[@]} -gt 0 ] || [ -f "$RP" ]; then
+# --summary goes into the report too, because settle.sh reads it for phrases that say a part was
+# left out ("the second tab is not done"). It has its own field, doneSummary, written over on every
+# call that gives one, so this line is always the worker's current statement. --flag=value, so a
+# summary that starts with a dash is not read as another flag.
+SUM=(); [ -z "$SUMMARY" ] || SUM=("--done-summary=$SUMMARY")
+if [ ${#NOTES[@]} -gt 0 ] || [ ${#SUM[@]} -gt 0 ] || [ -f "$RP" ]; then
   rp=(); [ -z "$REPORT" ] || rp=(--report "$REPORT")
   dp=(); [ -z "$DISPATCH" ] || dp=(--dispatch "$DISPATCH")
   ( [ -z "$CWD" ] || cd "$CWD" || exit 2
     python3 "$HERE/write-report.py" --task "$TASK" ${dp[@]+"${dp[@]}"} ${rp[@]+"${rp[@]}"} --replace-open \
-      ${NOTES[@]+"${NOTES[@]}"} >/dev/null ) \
+      ${SUM[@]+"${SUM[@]}"} ${NOTES[@]+"${NOTES[@]}"} >/dev/null ) \
     || die "could not record --not-done/--question in the report (${REPORT:-.orca/tasks/$TASK/report.json})"
 fi
 

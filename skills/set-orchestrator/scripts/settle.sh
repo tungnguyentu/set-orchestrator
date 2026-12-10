@@ -29,7 +29,18 @@
 # --follow-up <task id> (the Task that does the rest). The follow-up must be a dispatch of this state
 # file, not this Task, that started at or after it and that can still deliver: a verify_failed,
 # abandoned or dispatch_failed Task is refused with exit 2, and so is an older one.
-# Recorded as verify.not_done, verify.worker_questions, and verify.partial_accepted or verify.follow_up.
+# Prose counts too: the report's summary, its doneSummary (the worker's last orca-done.sh --summary) and
+# each step's notes are scanned for phrases that say a part was left out, in English and Vietnamese
+# (scripts/report_flags.py holds the list). A hit is stored as verify.summary_flags with the sentence that
+# matched and fails the Task with the same two ways out, so a worker cannot bury a gap in a summary line.
+# A report that is there but cannot be read as an object is a warning that the prose was NOT scanned, and
+# a read step that dies outright fails the Task: an unreadable report is never a pass.
+# Acceptance duration: verify-checklist.py records durationSec per command. For a Task whose title is not
+# verify-*, a command over 60 seconds (ORCH_SLOW_ACCEPTANCE_SEC) adds a warning, never a failure, because
+# the gate reruns the acceptance three times per Task. verify.acceptanceLockWaitSec holds how long this run
+# waited for the repository's acceptance lock.
+# Recorded as verify.not_done, verify.worker_questions, verify.summary_flags, and verify.partial_accepted
+# or verify.follow_up.
 # A request is reported done only once those are settled too (orch_state.py request-close).
 # Exit: verify-checklist's exit code (0 pass, 2 fail); 2 also for bad input, for files outside Ownership,
 # and for a worker's open items.
@@ -57,7 +68,7 @@ while [ $# -gt 0 ]; do
     --accept-scope) SCOPE_OK="${2:-}"; SCOPE_GIVEN=1; shift 2 ;;
     --accept-partial) PARTIAL_OK="${2:-}"; PARTIAL_GIVEN=1; shift 2 ;;
     --follow-up) FOLLOW_UP="${2:-}"; FOLLOW_GIVEN=1; shift 2 ;;
-    -h|--help) sed -n '2,37p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,48p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
 done
@@ -127,21 +138,61 @@ print(json.dumps(v))' "$OUT" "$SCOPE_JSON")"
   fi
 fi
 
-# what the worker said it did not do, or still asks: it reaches the user only if it stops this Task
-OPEN_JSON="$(python3 - "${REPORT:-}" <<'PY'
-import json, sys
+# what the worker said it did not do, or still asks, plus what its prose says it left out: each of
+# them reaches the user only if it stops this Task
+OPEN_JSON="$(ORCH_HERE="$HERE" python3 - "${REPORT:-}" <<'PY'
+import json, os, sys
+sys.path.insert(0, os.environ["ORCH_HERE"])
 path = sys.argv[1] if len(sys.argv) > 1 else ""
-out = {"notDone": [], "questions": []}
-try:
-    with open(path, encoding="utf-8") as f:
-        d = json.load(f)
-    for k in out:
-        out[k] = [str(x).strip() for x in (d.get(k) or []) if str(x).strip()]
-except Exception:
-    pass
+out = {"notDone": [], "questions": [], "summaryFlags": [], "scanError": ""}
+
+
+def safe(value):
+    """The text without characters this process cannot write out (a lone surrogate from a report)."""
+    return str(value).encode("utf-8", "replace").decode("utf-8")
+
+
+# A report that exists but is not an object is reported, never passed over: unreadable prose is a
+# way around the gate. A report that is not there at all is the --no-report case and says nothing.
+d = None
+if path and os.path.exists(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        if not isinstance(d, dict):
+            raise ValueError("the report's top level is not an object")
+    except Exception as e:
+        d = None
+        out["scanError"] = safe(f"{type(e).__name__}: {e}")
+if isinstance(d, dict):
+    for k in ("notDone", "questions"):
+        v = d.get(k)
+        out[k] = [safe(x).strip() for x in v if str(x).strip()] if isinstance(v, list) else []
+    # the prose scan is kept apart: it must never swallow notDone, and it must say when it failed
+    try:
+        import report_flags
+        out["summaryFlags"] = [{k: safe(v) for k, v in f.items()} for f in report_flags.scan_report(d)]
+    except Exception as e:
+        out["scanError"] = safe(f"{type(e).__name__}: {e}")
 print(json.dumps(out, ensure_ascii=False))
 PY
 )"
+# No JSON at all means the step died, so nothing about the report was read: fail closed.
+if [ -z "$OPEN_JSON" ]; then
+  OPEN_JSON='{"notDone": [], "questions": [], "summaryFlags": [], "scanError": ""}'
+  OUT="$(python3 - "$OUT" "${REPORT:-the report}" <<'PY'
+import json, sys
+v = json.loads(sys.argv[1].strip().splitlines()[-1]) if sys.argv[1].strip() else {}
+v["ok"] = False
+v.setdefault("errors", []).append(
+    "the report's open items and prose could not be read at all (%s): the step that reads them "
+    "produced nothing. Read the report yourself before you settle this Task" % sys.argv[2])
+print(json.dumps(v, ensure_ascii=False))
+PY
+)"
+  RC=2
+  echo "settle.sh: FAIL - the report's open items could not be read; read ${REPORT:-the report} yourself" >&2
+fi
 N_OPEN="$(printf '%s' "$OPEN_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d["notDone"])+len(d["questions"]))')"
 if [ "$RC" = 0 ] && [ "${N_OPEN:-0}" != 0 ] && [ -z "$PARTIAL_OK" ] && [ -z "$FOLLOW_UP" ]; then
   OUT="$(python3 -c 'import json,sys
@@ -156,6 +207,69 @@ print(json.dumps(v, ensure_ascii=False))' "$OUT" "$OPEN_JSON")"
   echo "settle.sh: FAIL - the worker left $N_OPEN item(s) not done or open; read them in ${REPORT:-the report}" >&2
 fi
 
+# a gap the worker wrote only in prose: the summary or a step's notes say a part was left out
+N_FLAG="$(printf '%s' "$OPEN_JSON" | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("summaryFlags") or []))')"
+if [ "$RC" = 0 ] && [ "${N_FLAG:-0}" != 0 ] && [ -z "$PARTIAL_OK" ] && [ -z "$FOLLOW_UP" ]; then
+  OUT="$(python3 - "$OUT" "$OPEN_JSON" <<'PY'
+import json, sys
+v = json.loads(sys.argv[1].strip().splitlines()[-1]) if sys.argv[1].strip() else {}
+flags = json.loads(sys.argv[2])["summaryFlags"]
+shown = "; ".join("%s: '%s'" % (f["where"], f["sentence"]) for f in flags[:3])
+v["ok"] = False
+v.setdefault("errors", []).append(
+    "the report says %d part(s) were left out, in prose only: %s. Read each sentence, tell the user, "
+    "then rerun settle.sh with --accept-partial \"<reason>\" or --follow-up <task id>" % (len(flags), shown))
+print(json.dumps(v, ensure_ascii=False))
+PY
+)"
+  RC=2
+  echo "settle.sh: FAIL - the report says $N_FLAG part(s) were left out; read ${REPORT:-the report}" >&2
+fi
+
+# the prose scan failing silently would be a way around the gate: say so instead
+SCAN_ERR="$(printf '%s' "$OPEN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("scanError") or "")')"
+if [ -n "$SCAN_ERR" ]; then
+  OUT="$(python3 - "$OUT" "$SCAN_ERR" <<'PY'
+import json, sys
+v = json.loads(sys.argv[1].strip().splitlines()[-1]) if sys.argv[1].strip() else {}
+v.setdefault("warnings", []).append(
+    "the report's summary and notes were NOT scanned for left-out work (%s): read them yourself" % sys.argv[2])
+print(json.dumps(v, ensure_ascii=False))
+PY
+)"
+  echo "settle.sh: WARNING the prose scan did not run ($SCAN_ERR): read the report's summary yourself" >&2
+fi
+
+# an implement Task's acceptance runs three times per Task, so a slow command is a warning, never a failure
+T_TITLE="$(field task_title)"; [ -n "$T_TITLE" ] || T_TITLE="$(field title)"
+SLOW_OUT="$(ORCH_HERE="$HERE" python3 - "$OUT" "$T_TITLE" "${ORCH_SLOW_ACCEPTANCE_SEC:-}" <<'PY'
+import json, os, sys
+sys.path.insert(0, os.environ["ORCH_HERE"])
+import orch_state
+v = json.loads(sys.argv[1].strip().splitlines()[-1]) if sys.argv[1].strip() else {}
+try:
+    limit = float(sys.argv[3] or orch_state.SLOW_ACCEPTANCE_SEC)
+except ValueError:  # a limit that is not a number falls back, and never costs the verify output
+    limit = float(orch_state.SLOW_ACCEPTANCE_SEC)
+if not orch_state.is_verify_title(sys.argv[2]):
+    for a in v.get("acceptance") or []:
+        try:
+            secs = float(a.get("durationSec"))
+        except (TypeError, ValueError):
+            continue
+        if secs > limit:
+            cmd = str(a.get("command") or "")[:80]
+            v.setdefault("warnings", []).append(
+                "acceptance command ran %.0fs, over the %.0fs limit: %s. The gate runs it three times per "
+                "Task. Put only the tests of the touched modules in an implement Task. The whole suite goes "
+                "to verify-regression-<run>" % (secs, limit, cmd))
+            print("settle.sh: WARNING acceptance took %.0fs (limit %.0fs): %s" % (secs, limit, cmd),
+                  file=sys.stderr)
+print(json.dumps(v, ensure_ascii=False))
+PY
+)"
+[ -z "$SLOW_OUT" ] || OUT="$SLOW_OUT"   # a step that printed nothing must not lose the verify output
+
 STATUS="settled"; [ "$RC" = 0 ] || STATUS="verify_failed"
 ORCH_HERE="$HERE" python3 - "$STATE" "$TASK" "$STATUS" "$OUT" "$GATE_JSON" "$SCOPE_JSON" "$SCOPE_OK" "$OPEN_JSON" "$PARTIAL_OK" "$FOLLOW_UP" <<'PY' || echo "settle.sh: WARNING could not update state" >&2
 import json, sys, time, os
@@ -166,7 +280,8 @@ except Exception:
     v = {"raw": out[-500:]}
 patch = {"task_id": task, "status": status, "settled": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
          "verify": {k: v.get(k) for k in ("ok", "specIntegrity", "passed", "total", "errors", "warnings",
-                                           "unverifiedItems", "protectedViolations", "acceptance")}}
+                                           "unverifiedItems", "protectedViolations", "acceptance",
+                                           "acceptanceLockWaitSec")}}
 try:
     g = json.loads(gate)
 except Exception:
@@ -187,7 +302,8 @@ except Exception:
     o = {}
 patch["verify"]["not_done"] = o.get("notDone") or []
 patch["verify"]["worker_questions"] = o.get("questions") or []
-if patch["verify"]["not_done"] or patch["verify"]["worker_questions"]:
+patch["verify"]["summary_flags"] = o.get("summaryFlags") or []
+if patch["verify"]["not_done"] or patch["verify"]["worker_questions"] or patch["verify"]["summary_flags"]:
     if partial_ok:
         patch["verify"]["partial_accepted"] = partial_ok
     if follow_up:

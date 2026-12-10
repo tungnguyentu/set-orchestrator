@@ -25,7 +25,7 @@ The worker's side lives in `<pane>/.orca/worker-contract.md` (template `referenc
 
 ## 3. Frozen gate
 
-Workers run as your OS user, often in bypass mode, so a worker can edit the gate scripts and make its own gate pass. `dispatch.sh` therefore freezes the gate files (`GATE_FILES` in `orch_state.py`, with `scope-check.py` and `worklog.py`) into `<state dir>/gate/<hash>/`. It exits 4 when the skill's scripts changed later. Pass `--accept-gate-change` only when you changed them yourself. Always settle with the frozen `settle.sh`, which fails the Task when either copy was changed.
+Workers run as your OS user, often in bypass mode, so a worker can edit the gate scripts and make its own gate pass. `dispatch.sh` therefore freezes the gate files (`GATE_FILES` in `orch_state.py`, with `scope-check.py`, `worklog.py` and `report_flags.py`) into `<state dir>/gate/<hash>/`. It exits 4 when the skill's scripts changed later. Pass `--accept-gate-change` only when you changed them yourself. Always settle with the frozen `settle.sh`, which fails the Task when either copy was changed.
 
 Limit: this stops a worker that edits the gate it is told to run. It does not stop a same-user attacker that rewrites the frozen copy, the state file and their hashes together. For that, run workers as another OS user, or in a sandbox that cannot write `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/`.
 

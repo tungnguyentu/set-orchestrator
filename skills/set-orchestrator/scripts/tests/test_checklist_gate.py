@@ -3,13 +3,17 @@
 Run:  python3 -m pytest scripts/tests -q     (or: python3 -m unittest discover -s scripts/tests -v)
 Only needs python3, git and bash; Orca is replaced by a fake CLI.
 """
-import json, os, shutil, stat, subprocess, sys, tempfile, unittest
+import json, os, re, shutil, stat, subprocess, sys, tempfile, unittest
 
 SCRIPTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SCRIPTS)
 from checklist_spec import spec_hash  # noqa: E402
 
 PY = sys.executable
+
+# Acceptance runs take one lock per repository. Every module that runs the gate imports this one,
+# so point ORCH_LOCK_DIR at a temporary path here and the test repos leave nothing in ~/.config.
+os.environ.setdefault("ORCH_LOCK_DIR", os.path.join(tempfile.gettempdir(), "orca-test-locks"))
 
 
 def wr(path, text):
@@ -295,7 +299,10 @@ class TestEvidence(Repo):
         self.assertEqual(s["unverifiedItems"], ["1", "2"])
 
     def test_bare_hex_real_commit_verified(self):
-        rc, s, err = self.with_ev(f"landed in {self.head[:9]}")
+        # the gate probes a bare hex token only when it holds a digit and a letter, so take the
+        # shortest prefix of at least 9 characters that has both (a random sha lacks one 1.5% of the time)
+        n = next((i for i in range(9, 41) if re.search(r"[0-9]", self.head[:i]) and re.search(r"[a-f]", self.head[:i])), 40)
+        rc, s, err = self.with_ev(f"landed in {self.head[:n]}")
         self.assertEqual(rc, 0, err)
         self.assertEqual(s["unverifiedItems"], [])
 

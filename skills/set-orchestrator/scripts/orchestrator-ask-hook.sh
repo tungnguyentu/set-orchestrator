@@ -22,6 +22,9 @@
 #   command that closes one. So the session cannot report a request as done while the ledger still
 #   holds it open, cannot lose the id of the request it just took, and cannot forget a question the
 #   user never answered.
+#   It also prints one line (orch_state.py slow-acceptance) while one of the last 5 settled Tasks that is
+#   not verify-* ran an acceptance command for more than 60 seconds: which Task, which command, how long,
+#   and what to put in an implement Task's acceptance instead.
 #   It also prints one line that names the worktrees whose branch is merged and unused
 #   (clean-worktrees.py --brief), until they are removed.
 #   It also appends the prompt (not one that starts with "/" or "<") to
@@ -181,6 +184,13 @@ if event == "UserPromptSubmit":
         line = ""
     if line:
         print(line)
+    try:  # an acceptance that runs for minutes costs every Task three times over: say so until it is fixed
+        slow = subprocess.run([sys.executable, os.path.join(here, "orch_state.py"), "slow-acceptance", state],
+                              capture_output=True, timeout=8).stdout.decode("utf-8", "replace").strip()
+        if slow:
+            print(slow)
+    except Exception:
+        pass
     try:  # worktrees whose branch is merged are litter: name them until they are removed
         pane = str(st.get("pane_path") or "")
         if pane:
