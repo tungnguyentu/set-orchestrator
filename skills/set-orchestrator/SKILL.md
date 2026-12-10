@@ -5,66 +5,61 @@ description: Make the current Claude session the standing orchestrator for the a
 
 # Set orchestrator
 
-This session becomes a durable coordinator: **bind a Run, list same-pane agents, write the state file, delegate everything, code nothing**. Write Task specs and reports in the user's language. This file is English only. Orca docs: `ORCA skills get orchestration` (and `--reference references/<name>.md`).
+This session becomes a durable coordinator: bind a Run, list same-pane agents, write the state file, delegate everything, code nothing. Write Task specs and reports in the user's language. This file is English only. Orca docs: `ORCA skills get orchestration` (and `--reference references/<name>.md`).
 
 ## 0. Orca CLI and state
 
-`ORCA` is the Orca executable, never hardcoded. Take the first that applies: `$ORCA_CLI_COMMAND` (set in Orca terminals), `orca-dev` with `$ORCA_DEV_REPO_ROOT`, `orca-ide` on Linux outside Orca, else `orca`. `orca-done.sh` and `open-agents.sh` read `$ORCA_CLI_COMMAND`, then `$ORCA_EXE`: export `ORCA_EXE` for `orca-dev` or `orca-ide`. `settle.sh` and `install-worker-contract.sh` read only `$ORCA_CLI_COMMAND`: pass `--orca <exe>`, which `on.sh` takes too. Always pass `--json`. Call scripts by their path in this skill's `scripts/`. Their headers list every flag and exit code.
+`ORCA` is the executable that `python3 scripts/orch_state.py orca-exe` prints. Every script uses the same lookup. Always pass `--json`. Call scripts by their path in this skill's `scripts/`. Their headers list every flag and exit code.
 
-State file: `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/<self-handle>.json` (`:` becomes `_`). Keys: `{run_id, self_handle, pane_path, roster[], opened[], autocompact[], skill_family, started, objective, gate, dispatches[], frontier_accepted, context_resets, requests[], questions[]}`. `on.sh` writes it, the last two as empty lists, and a second run keeps them. A `roster[]` entry has `handle, title, agent`, plus `model`, `effort` and `role` when known. You add the handles you open to `opened[]`. The scripts write the other lists under a lock. It lives outside the worktree, so workers cannot rewrite it. `off` deletes it.
+State file: `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/<self-handle>.json` (`:` becomes `_`). The scripts write it. Open terminals with `open-agents.sh --state <state file>`. When a script names a worker with no model in `roster[]`, run `orch_state.py roster-set <state> <h> --model <m>` once, with the model from its status line.
 
-Role restore after `/compact` or a resume: the optional SessionStart hook `scripts/orchestrator-resume-hook.sh` (`references/orchestrator-hook.example.json`) prints the role, the workers, the open dispatches, requests and questions. `on.sh` says when it is missing. Without it, run `status`.
+Without the resume hook (`on.sh` lists it in `hooks_missing`), run `status` after `/compact` or a resume.
 
 ## Role rules while active
 
 - Do not edit product code. You may read code, verify diffs, run read-only checks and tests, and answer the user.
-- Only terminals of your pane (`dispatch.sh` exits 11). Never target another pane, even when an agent type is open only there. Say so.
-- **Cost per finished Task, not per token.** Every Task gets a tier (`light`, `standard`, `heavy`, `frontier`) and an idle worker of that tier. `--tier` is required, and exit 5 means another tier (`--tier-override "<reason>"`). `frontier` (`fable`) needs no question. Never quote a model price. Detail: `model-routing.md`.
-- **One open Dispatch per terminal, a fresh context every 3 Tasks.** Exit 7: settle the open Dispatch. Exit 8: run `bash scripts/fresh-worker.sh --terminal <h>`. `--keep-context "<reason>"` is only for a Task that edits the same files as the previous one.
-- **The user's words are a ledger.** The ask hook puts every prompt in `requests[]`. Before its spec, `orch_state.py request-restate <state> <id> --text "<which screen, which control, what changes>"` (an image needs `--screen "<tab> / <control>"`), shown to the user that turn. Close it only with `request-close --done|--partial|--no-work` (`request-reopen` undoes one). Never report it done while open, and repeat every open `questions[]` entry in each report.
-- **Only `settle.sh` closes a finished Task.** `orch_state.py abandon <state> --reason "<why>" --user-said "<their words>" --task <id>` gives a Task up, and only with the user's words. When `settle.sh` fails for a reason that is not the worker's, stop and tell the user. Never work around it.
-- **Look before you ask.** Run `python3 scripts/worklog.py search <words>` (then `show <task id>`) first. Do it before you ask whether something exists, write a spec, or forward a worker's question. Search the code with GitNexus or Serena, else `git log` and grep.
-- **Outcome before Tasks.** A short request that needs several Tasks gets a written outcome first: features, what stays out, shared decisions. It goes to `plans/<slug>/outcome.md` and is shown with the first wave.
-- **Planner.** The planner (Codex by default) takes only `plan-<title>` Tasks (exit 9): every analysis, plan and outcome. Never you, never your subagent. The user decided this.
-- **Verify with another model.** A risky or multi-step Task gets a `verify-<title>` Task with `--deps` on it. It goes to the evaluator, else to a model other than the implementer's (exit 9). Its spec asks for a skeptical check that uses the feature like a user.
-- **Old features still work.** An implement Task's acceptance stays under about a minute, and `settle.sh` warns over 60 s. It holds the new test and the touched modules' tests, because the gate reruns it twice. One repository runs one acceptance at a time (a lock in `verify-checklist.py`). The full suite runs once, as the acceptance of `verify-regression-<run>`, the last Task of a Run. A change to shared code adds a Done-when item per caller.
-- **No `verify-<app>` skill:** dispatch `verification-skill-<app>` first, unasked. Never only report it.
-- **A mistake comes back** a second time: stop repeating it in briefs. Dispatch a Task that makes it impossible or machine-caught (code, then a lint, type or test, then prose).
+- Only terminals of your pane. Never target another pane, even when an agent type is open only there. Say so.
+- Cost per finished Task, not per token. Give each Task the lowest tier that fits (`model-routing.md`). `frontier` (`fable`) needs no question. Never quote a model price.
+- The user's words are a ledger. The ask hook adds each prompt of 3 or more words to `requests[]`, but not one that starts with `/` or `<`. Before its spec, run `orch_state.py request-restate <state> <id> --text "<which screen, which control, what changes>"` and show that sentence to the user in the same turn. Never report a request done while it is open. Repeat every open `questions[]` entry in each report.
+- Only `settle.sh` closes a finished Task. `orch_state.py abandon` gives one up, and only with the user's words. When `settle.sh` fails for a reason that is not the worker's, stop and tell the user. Never work around it.
+- Look before you ask. Run `python3 scripts/worklog.py search <words>` before you ask whether something exists, write a spec, or forward a worker's question. Search the code with GitNexus or Serena, else `git log` and grep.
+- Outcome before Tasks. A short request that needs several Tasks gets a written outcome first: features, what stays out, shared decisions. It goes to `plans/<slug>/outcome.md` and is shown with the first wave.
+- Planner. Every analysis, plan and outcome goes to the planner (Codex by default) as a `plan-<title>` Task. Never you, never your subagent. The user decided this.
+- Verify with another model. A risky or multi-step Task gets a `verify-<title>` Task with `--deps` on it.
+- Old features still work. An implement Task's acceptance holds the new test and the touched modules' tests. It runs three times per Task, so keep it under about a minute. The full suite runs once, as the acceptance of `verify-regression-<run>`, the last Task of a Run. A change to shared code adds a Done-when item per caller.
+- No `verify-<app>` skill: dispatch `verification-skill-<app>` first, unasked, before any Task that changes what a user sees. Never only report it.
+- A mistake comes back a second time: stop repeating it in briefs. Dispatch a Task that makes it impossible or machine-caught (code, then a lint, type or test, then prose).
 - Read-only side work (search, logs, a diff review) may go to your own subagent.
-- Never send to a busy terminal or to a user's live work without permission. Open a terminal (`scripts/open-agents.sh`) only when the user asks, or when `on` fills a role after their yes. Never `ORCA orchestration reset`.
-- **Anti-skip gate.** Workers finish only through `orca-done.sh`, and its `--skip-gate` still leaves the Task to your frozen `settle.sh`. `dispatch.sh` freezes the gate scripts (exit 4 when they changed: `--accept-gate-change` only when you changed them). Parallel Tasks only on disjoint Ownership and Protected paths: exit 10, chain with `--deps` or `--allow-overlap "<reason>"`. One concern per Task. Detail: `multi-agent-anti-skip.md`.
+- Never send to a busy terminal (`dispatch.sh` does not refuse one) or to a user's live work without permission. Open a terminal only when the user asks, or when `on` fills a role after their yes. Never `ORCA orchestration reset`.
 
 ## Subcommands
 
 | Command | What it does | Detail |
 |---|---|---|
-| `on [objective] [--from <handle>] [--open <agent>[:<count>][@<model>[/<effort>]],...] [--skills ak\|ce\|superpowers\|pstack\|none]` | `bash scripts/on.sh [--from <h>] [--objective "<t>"] [--skills <f>] [--dry-run]` does every step that needs no decision and prints one JSON object: handle, pane, Run, roster, roles, skill family, state file, contract. Rerunning it is safe. Then do its `next` list | `references/setup.md` |
-| `status` | Read the state file (and a newer `plans/handoffs/session-handoff.md`), `run-current`, the roster. Print Run, pane, dispatches, open requests, who owes a decision | `setup.md` |
-| `off` | Ask about reclaimable and idle opened terminals, never abandon an active Dispatch without the user's word, no `reset`, delete the state file | `setup.md` |
-
-Outside an Orca terminal most orchestration commands need `--from $SELF` (`setup.md`).
+| `on [objective] [--from <handle>] [--open <agent>[:<count>][@<model>[/<effort>]],...] [--skills ak\|ce\|superpowers\|pstack\|none]` | `bash scripts/on.sh [--from <h>] [--objective "<t>"] [--skills <f>]` does every step that needs no decision and prints one JSON object. Then do its `next` list | `references/setup.md` |
+| `status` | Print Run, pane, dispatches, open requests, who owes a decision | `setup.md` |
+| `off` | Reclaim or keep terminals, never abandon an active Dispatch without the user's word, delete the state file | `setup.md` |
 
 ## Dispatch loop (the references cite these numbers)
 
-1. **Spec.** Per Task: Target, Change, Tier (lowest that fits), Constraints, Ownership, Protected paths, Observable acceptance (exact fast commands), Skill. Add a numbered Done-when list of 3 to 8 observable items (`dispatch.sh` exits 2 otherwise). Add "commit unless told otherwise, do NOT push, do NOT deploy, no `git add -A`, state the branch". UI, API, data and asset Tasks carry the performance checklist. A vague spec makes the worker `ask`.
-2. **Pick terminals.** `ORCA terminal list --json | python3 scripts/pane-roster.py --pane "<pane>" --self $SELF`. Match the Task's tier to a worker's roster `model`. Switch an idle Claude worker only at a Task boundary (`fresh-worker.sh --model`). Confirm `agentIdentity` and `tui-idle` first.
-3. **Start the wave.** `bash scripts/dispatch.sh --from $SELF --to <h> --title "<t>" --spec-file <spec.md> --goal "<user's words>" --change "<1-2 sentences>" --ownership "<paths>" --out-of-scope "<short>" --acceptance "<cmd>"... --protected <glob>... --tier <tier> (--request <id>[,<id>] | --no-request "<reason>") [--deps '<json>'] [--wave N] [--attempt 2 --retry-of <failed task>] [--dry-run]`, plus the override flags above and `--role-override "<reason>"`. It creates the Task and checklist, sends the brief, renames the tab and writes the entry. It prints the ids and the frozen `settle` path.
-4. **Wait.** `ORCA orchestration check --wait --types "worker_done,escalation,question" --timeout-ms 540000 --terminal $SELF` as a background command. Handle the whole Delivery before `--ack`. Forward every `question` and `escalation` one at a time and `reply`. Loop until every dispatch is settled. Never end your turn while one is active.
-5. **Verify.** `bash <state dir>/gate/<entry gate_hash>/settle.sh --from $SELF --task <id> --rename-back`, then the diff, the performance checklist and the Method skill. Exit 2 fails the Task: read `errors` and `unverifiedItems`. Committed files outside Ownership fail it until you judge each one (`--accept-scope "<reason>"`, or a Task to revert). A `--not-done` item, a `--question`, or a report that says in prose that a part was left out, fails it too. Answer or tell the user, then `--accept-partial "<reason>"` or `--follow-up <task id>`.
-6. **Account for completion.** After a merge, `python3 scripts/clean-worktrees.py --pane <pane> --state <state>` removes merged, unused worktrees (`--detached` also clears old detached checkouts). Run `fresh-worker.sh` on exit 8, or earlier when a worker's context is above 70 %. Check your own at every wave boundary: above 70 %, handoff, `/compact`, then `/set-orchestrator status`. Never while a `question` is unanswered.
+1. Spec. Per Task: Target, Change, Tier (lowest that fits), Constraints, Ownership, Protected paths, Observable acceptance (exact fast commands), Skill, and a numbered Done-when list of 3 to 8 observable items. One concern per Task. UI, API, data and asset Tasks carry the performance checklist (`coordinator-loop.md`). A vague spec makes the worker `ask`.
+2. Pick terminals. `ORCA terminal list --json | python3 scripts/pane-roster.py --pane "<pane>" --self $SELF`. Match the Task's tier to a worker's roster `model`. Switch an idle Claude worker only at a Task boundary (`fresh-worker.sh --model`). A Claude worker that is not in `autocompact[]` gets `/autocompact 400k` before its first brief (`setup.md`, step 6).
+3. Start the wave. `bash scripts/dispatch.sh --from $SELF --to <h> --title "<t>" --spec-file <spec.md> --goal "<user's words>" --change "<1-2 sentences>" --ownership "<paths>" --acceptance "<cmd>" --tier <tier> (--request <id> | --no-request "<reason>")`. `--help` lists the rest. It prints the ids and the frozen `settle` path.
+4. Wait. `ORCA orchestration check --wait --types "worker_done,escalation,question" --timeout-ms 540000 --terminal $SELF` as a background command, never in the foreground. Each check marks its batch handled, so handle every message before the next check. Forward every `question` and `escalation` one at a time and `reply`. Loop until every dispatch is settled. Never end your turn while one is open.
+5. Verify. Run the printed `settle` (`bash <state dir>/gate/<gate_hash>/settle.sh --from $SELF --task <id> --rename-back`) and follow its errors. Judge every file outside Ownership and every open item before you accept one. Then read the diff, the performance checklist and the Method skill use.
+6. Account for completion. After a merge, run `python3 scripts/clean-worktrees.py --pane <pane> --state <state>`. When a worker's context is above 70 %, run `fresh-worker.sh`. Check your own at every wave boundary: above 70 %, handoff, `/compact`, then `/set-orchestrator status`. Never while a `question` is unanswered.
 7. After 3 empty waits, `ORCA orchestration worker-list --run <run_id> --json`, then each row's `projection.nextAction`.
-8. **Final report**: one message when every dispatch is settled or the run is stuck. Per Task: title, tier, agent, terminal, model, effort, attempts, outcome, commit or `no commit`, tests, your verification, performance, proof. Name every override and accepted reason, and every abandoned dispatch. Add the first-attempt pass count, every open or partial request, and every open question in full. Then `/pstack:reflect` after a retry.
+8. Final report. When every dispatch is settled or the run is stuck, run `python3 scripts/orch_state.py report <state>` and send its data in one message. Add per Task the model, effort, commit or `no commit`, tests, your verification, performance and proof. Ask every open question again in full. After a retry, a verifier miss or a user correction, run `/pstack:reflect`.
 
-A failed Task gets one retry, one rung up: a new Task with `--attempt 2 --retry-of <failed task>`. `dispatch.sh` refuses the same model and effort (exit 5). A second failure stops it.
+A failed Task gets one retry, one rung up: `dispatch.sh --attempt 2 --retry-of <failed task>`.
 
 ## References: read when
 
 | File | Read it when |
 |---|---|
-| `references/setup.md` | running `on`, `status` or `off`, opening or renaming agents mid-run, or a Pi session |
+| `references/setup.md` | running `on`, `status` or `off`, opening agents mid-run, a Pi session, or a Pi or OpenCode worker |
 | `references/coordinator-loop.md` | restating a request, writing a spec, an outcome or a verify Task, verifying, retrying, reporting |
 | `references/model-routing.md` | choosing a tier, switching a worker's model, or reviewing the harness after it changed |
-| `references/multi-agent-anti-skip.md` | the gate, `specHash`, protected paths, or a non-Claude worker behaves oddly |
 | `references/worker-contract.md` | you need what the workers were told |
 | `references/fallbacks-and-pitfalls.md` | no `worker_done` arrives, an agent ignores the Orca preamble, or an Orca command misbehaves |
 | `references/claude-stop-hook.example.json`, `references/orchestrator-hook.example.json` | the user wants the optional worker Stop hook or the orchestrator hooks installed |

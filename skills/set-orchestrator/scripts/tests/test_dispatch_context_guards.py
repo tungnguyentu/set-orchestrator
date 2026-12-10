@@ -310,7 +310,7 @@ class TestContextGuard(GuardBase):
 
     def test_non_claude_worker_is_not_checked(self):
         self.seed_n(6, "term_w3")
-        r = self.to("term_w3", "--title", "plan-app")  # the Codex worker is the planner
+        r = self.to("term_w3", "--title", "plan-app", "--ownership", "plans/app/outcome.md")  # the Codex worker plans
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_agent_comes_from_the_roster_before_the_flag(self):
@@ -320,7 +320,8 @@ class TestContextGuard(GuardBase):
     def test_agent_flag_is_used_without_a_roster_entry(self):
         self.seed_n(3, "term_zz")
         self.assertEqual(self.to("term_zz", "--agent", "claude").returncode, 8)
-        self.assertEqual(self.to("term_zz", "--agent", "codex").returncode, 0)
+        # a handle outside the roster has no model: the tier guard needs an override for it
+        self.assertEqual(self.to("term_zz", "--agent", "codex", "--tier-override", "opened by hand").returncode, 0)
 
     def test_count_restarts_after_context_reset(self):
         self.seed_n(3)

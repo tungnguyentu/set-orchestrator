@@ -112,7 +112,7 @@ These rules follow Anthropic's article [Harness design for long-running applicat
 - A `verify-<title>` Task for something a user can see uses the feature in the running application, names every stub, and reports every doubt as a finding. One failed item fails the verification. When a defect passes a verify Task, the orchestrator writes that case into the verification skill's feature map.
 - Old features still work, and the gate does not fight itself. One repository runs one acceptance at a time. `verify-checklist.py --rerun-acceptance` takes an exclusive lock per repository before the commands and holds it until they end. The worker's `orca-done.sh` and the orchestrator's `settle.sh` then never overlap on one database or one port. The lock is keyed by the git common directory, so every worktree of a repository shares it. Waiting is bounded (`--lock-timeout SEC`, 30 minutes by default, `0` means do not wait). A timeout never fails a Task: the run goes ahead and adds a warning, and the JSON records `acceptanceLockWaitSec`.
 - An acceptance that is slow is reported, not guessed at. `verify-checklist.py` records `durationSec` per command. `settle.sh` stores it and warns when a command of a Task that is not `verify-` ran longer than 60 seconds (`ORCH_SLOW_ACCEPTANCE_SEC` changes the limit). The prompt hook repeats that line (`orch_state.py slow-acceptance <state>`) while one of the last five settled Tasks is over it. The line names the Task, the command and the duration.
-- Old features still work. An implement Task's acceptance holds only fast tests (the new test and the tests of the touched modules), because the gate reruns it twice. A change to shared code carries a Done-when item for its callers (`/pstack:blast-radius` with pstack). Every Run ends with one `verify-regression-<run>` Task that runs the whole test suite once and, when the Run changed something a user can see, uses every other feature in the feature map. Detail: `references/coordinator-loop.md`, section "Old features still work".
+- Old features still work. An implement Task's acceptance holds only fast tests (the new test and the tests of the touched modules), because it runs three times per Task. A change to shared code carries a Done-when item for its callers (`/pstack:blast-radius` with pstack). Every Run ends with one `verify-regression-<run>` Task that runs the whole test suite once and, when the Run changed something a user can see, uses every other feature in the feature map. Detail: `references/coordinator-loop.md`, section "Old features still work".
 - Merged worktrees are removed. `scripts/clean-worktrees.py --pane <pane> --state <state file>` removes each worktree whose branch is merged into the base branch, with its branch. It keeps a worktree that is dirty, unmerged, named by an open Task, or the target of a symbolic link from another worktree. The prompt hook names the merged worktrees until they are gone. A detached worktree, such as an old deploy checkout, is kept unless you pass `--detached`. With that flag it is removed when every one of these holds. Its HEAD is an ancestor of a base. It is clean. No bisect, rebase, merge, cherry-pick or revert is in progress in it. No open Task names it. Nothing links into it. No running process works inside it. The last check needs a process listing it can trust. A sandbox hands `lsof` only the caller's own family, and reports no error. So the listing counts only when it also holds a process of this user outside that family. Without that proof the worktree stays and the reason says to rerun outside the sandbox. The `--brief` line never counts detached worktrees.
 - Each part of the harness holds an assumption about what a model cannot do alone. When a worker model changes, the orchestrator checks each part against the recorded numbers and proposes to remove one part at a time. Detail: `references/model-routing.md`, section "Review the harness when a model changes".
 
@@ -139,7 +139,7 @@ Workers get worse as their context fills, and a Task is cheap next to a worker t
 - Your own uncommitted work does not fail the gate. Protected files that were already modified or untracked when a Task was dispatched are recorded in the checklist (`protectedBaseline`, part of the specHash) and are skipped while their content is unchanged.
 - `fresh-worker.sh --model <name> [--effort <level>]` also switches the worker's model after the `/clear` and updates its `roster[]` entry.
 - Parallel Tasks only on disjoint paths. When a new Task's Ownership meets the Ownership or Protected paths of an open Task, `dispatch.sh` exits 10. Chain the Tasks with `--deps`, or pass `--allow-overlap "<reason>"`.
-- Scope. `settle.sh` runs `scope-check.py` and fails a Task that committed files outside its Ownership. The orchestrator judges each file, then reverts it with a follow-up Task or reruns `settle.sh` with `--accept-scope "<reason>"`.
+- Scope. `settle.sh` runs `scope-check.py` and fails a Task that committed files outside its Ownership. For a `--no-commit` Task it reads the uncommitted files of the working tree instead. The orchestrator judges each file, then reverts it with a follow-up Task or reruns `settle.sh` with `--accept-scope "<reason>"`.
 - Done-when lists hold 3 to 8 items. `dispatch.sh` exits 2 otherwise.
 
 ### The request ledger: what you asked for, and what it still owes you
@@ -213,8 +213,9 @@ From then on, every implementation request goes through the dispatch loop: write
 | `skills/set-orchestrator/SKILL.md` | The skill itself, kept short: role rules, the subcommand table, the dispatch loop outline and a pointer to each reference. |
 | `skills/set-orchestrator/references/setup.md` | The full `on`, `status` and `off` procedures. |
 | `skills/set-orchestrator/references/fallbacks-and-pitfalls.md` | What to do when a worker never sends `worker_done`, and Orca pitfalls. |
-| `skills/set-orchestrator/references/model-routing.md` | Task tiers, the tier guard, the `frontier` tier, the `--open` model syntax, the retry rung order, and what to measure. |
-| `skills/set-orchestrator/references/coordinator-loop.md` | The detailed loop, the roles, the outcome, the verify Task, the regression checks, the worker brief template, the Method and Context table, and the Orca error table. |
+| `skills/set-orchestrator/references/model-routing.md` | Task tiers, the `frontier` tier, when to verify and when to escalate, how to change a worker's model, and what to measure. |
+| `skills/set-orchestrator/references/coordinator-loop.md` | The detailed loop, the roles, the outcome, the verify Task, the regression checks, the final report, and the Orca error table. |
+| `skills/set-orchestrator/references/skill-families.md` | The Method and Context lines per skill family, as data that `install-worker-contract.sh` parses. |
 | `skills/set-orchestrator/scripts/on.sh` | Runs every step of `on` that needs no decision from you, and prints one JSON object with the result and a `next` list of what is left. Idempotent, with `--dry-run`. |
 | `skills/set-orchestrator/scripts/self-handle.sh` | Prints this session's Orca terminal handle. |
 | `skills/set-orchestrator/scripts/pane-roster.py` | Lists the terminals in a pane and marks which ones are eligible workers. Resolves a worker by tab title. |
@@ -265,9 +266,11 @@ Scripts need bash and Python 3 (macOS and Linux). Windows is not supported.
 ## Safety notes
 
 - The orchestrator only sends work to terminals whose worktree path equals its own pane. Orca does not enforce this. `dispatch.sh` does, with exit 11.
-- It never sends to a busy terminal, never opens a terminal unless you ask, and never runs `orca orchestration reset`.
+- The skill tells the orchestrator not to send to a busy terminal. No script refuses one: `dispatch.sh` waits up to two minutes for the terminal to go idle and then sends.
+- It never opens a terminal unless you ask, and never runs `orca orchestration reset`.
 - Agents opened with `--open` run in auto or bypass permission modes (Claude `--permission-mode auto`, the others bypass prompts). Use this only in a checkout you are willing to let an agent change without confirmation.
 - Workers are told to commit but never push or deploy.
+- The frozen gate stops a worker that edits the gate it is told to run. It does not stop a same-user attacker that rewrites the frozen copy, the state file and their hashes together. For that, run workers as another OS user, or in a sandbox that cannot write `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/`.
 
 ## License
 

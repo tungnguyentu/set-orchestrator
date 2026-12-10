@@ -18,11 +18,16 @@
 # roster[] entry (orch_state.py roster-set) -> record orch_state.py context-reset (time and handoff path)
 # -> print one JSON line {ok, terminal, handoff, model, effort}.
 # --model and --effort accept only letters, digits and . _ [ ] - (the rule open-agents.sh applies to model
-# ids); --effort needs --model. Only Claude workers understand these commands; check the agent first.
+# ids); --effort needs --model.
+# Claude only: /clear, /model and /effort are Claude Code commands, so a roster[] agent that is not claude*
+# (codex, grok, antigravity, pi, opencode) is exit 6 before anything is sent. Such a worker gets a fresh
+# context when it is closed and a new one is opened (open-agents.sh). A handle with no agent in roster[]
+# is not refused.
 # --dry-run prints the steps and sends nothing (the state-file checks still run).
 # Exit: 0 done; 2 bad input; 1 an Orca step failed or the roster entry could not be updated (a reset that
 # already happened is still recorded); 3 the terminal has an open Dispatch (nothing sent); 4 the terminal
-# is not idle (nothing sent); 5 no fresh handoff file after two requests (no /clear sent).
+# is not idle (nothing sent); 5 no fresh handoff file after two requests (no /clear sent); 6 the worker
+# is not Claude (nothing sent).
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -42,18 +47,13 @@ while [ $# -gt 0 ]; do
     --effort) EFFORT="${2:-}"; shift 2 ;;
     --timeout-ms) WAIT_MS="${2:-}"; shift 2 ;;
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
 done
 
-# ---- resolve ORCA (SKILL.md section 0) and the state file, as dispatch.sh does ----
-if [ -z "$ORCA" ]; then
-  if [ -n "${ORCA_CLI_COMMAND:-}" ]; then ORCA="$ORCA_CLI_COMMAND"
-  elif [ -n "${ORCA_DEV_REPO_ROOT:-}" ]; then ORCA="orca-dev"
-  elif [ "$(uname -s)" = Linux ] && [ -z "${ORCA_TERMINAL_HANDLE:-}" ] && command -v orca-ide >/dev/null 2>&1; then ORCA="orca-ide"
-  else ORCA="orca"; fi
-fi
+# ---- resolve ORCA (the shared lookup) and the state file, as dispatch.sh does ----
+[ -n "$ORCA" ] || ORCA="$(python3 "$ST" orca-exe)"
 if [ -z "$STATE" ]; then
   [ -n "$SELF" ] || die "--from <self handle> or --state is required outside an Orca terminal"
   STATE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/${SELF//:/_}.json"  # chat addresses contain ":"
@@ -74,6 +74,12 @@ if [ -n "$EFFORT" ]; then
   [ -n "$MODEL" ] || die "--effort needs --model"
   safe_id "$EFFORT" || die "bad --effort '$EFFORT' (letters, digits and . _ [ ] - only)"
 fi
+W_AGENT="$(python3 "$ST" worker-info "$STATE" "$TO" agent 2>/dev/null || true)"
+case "$W_AGENT" in
+  ''|claude*) ;;
+  *) echo "fresh-worker.sh: $TO runs '$W_AGENT', not Claude; nothing sent. The handoff request, /clear, /model and /effort are Claude Code commands that $W_AGENT does not understand. For a fresh context, close the terminal and open a new one with open-agents.sh --state $STATE." >&2
+     exit 6 ;;
+esac
 REL="plans/handoffs/session-handoff-$TO.md"
 HANDOFF="$PANE/$REL"
 REQUEST="Write your session handoff now to $REL, as the Context section of .orca/worker-contract.md says, then stop."

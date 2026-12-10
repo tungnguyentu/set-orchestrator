@@ -27,19 +27,11 @@ def norm_title(text):
     return (text or "").lstrip(TITLE_GLYPHS).strip().casefold()
 
 
-def resolve_orca():
-    if os.environ.get("ORCA_CLI_COMMAND"):
-        return os.environ["ORCA_CLI_COMMAND"]
-    if os.environ.get("ORCA_DEV_REPO_ROOT"):
-        return "orca-dev"
-    if sys.platform.startswith("linux") and not os.environ.get("ORCA_TERMINAL_HANDLE"):
-        return "orca-ide"
-    return "orca"
-
-
 def load_terminals():
     if sys.stdin.isatty():
-        raw = subprocess.run([resolve_orca(), "terminal", "list", "--json"],
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import orch_state  # the lookup every script shares
+        raw = subprocess.run([orch_state.orca_exe(), "terminal", "list", "--json"],
                              capture_output=True, text=True, check=True).stdout
     else:
         raw = sys.stdin.read()

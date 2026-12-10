@@ -22,7 +22,8 @@
 # Prints one JSON object: self_handle, pane, run_id, run_created, roster, roles, skill_family,
 # state, resumed, worker_contract, verify_skill_reminder, hooks_missing, dry_run, next[].
 # "next" holds the steps that still need the model or the user: ask for a launch command, open the
-# missing roles after one yes, set auto-compact, rename the tabs, tell the user.
+# missing roles after one yes, record the model of each roster worker that has none (one line with the
+# roster-set command per worker), set auto-compact, rename the tabs, tell the user.
 #
 # Exit: 0 done; 2 bad arguments, Orca is not up, or no Run could be found or created (nothing is
 # written then); 3 the self handle could not be found.
@@ -32,7 +33,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL="$(cd "$HERE/.." && pwd)"
 ST="$HERE/orch_state.py"
 FROM=""; OBJECTIVE=""; SKILLS=""; DRY=0
-ORCA="${ORCA_CLI_COMMAND:-}"
+ORCA=""
 die() { echo "on.sh: $*" >&2; exit 2; }
 SKILLS_GIVEN=0
 need() { [ "$1" -ge 2 ] || die "$2 needs a value"; }   # an option without its value must not hang
@@ -43,17 +44,12 @@ while [ $# -gt 0 ]; do
     --skills) need $# --skills; SKILLS="$2"; SKILLS_GIVEN=1; shift 2 ;;
     --orca) need $# --orca; ORCA="$2"; shift 2 ;;
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
 done
 case "$SKILLS" in ''|ak|ce|superpowers|pstack|none) ;; *) die "--skills must be ak, ce, superpowers, pstack or none" ;; esac
-if [ -z "$ORCA" ]; then
-  if [ -n "${ORCA_DEV_REPO_ROOT:-}" ]; then ORCA=orca-dev
-  elif [ "$(uname -s)" = Linux ] && [ -z "${ORCA_TERMINAL_HANDLE:-}" ] && command -v orca-ide >/dev/null 2>&1; then ORCA=orca-ide
-  else ORCA=orca
-  fi
-fi
+[ -n "$ORCA" ] || ORCA="$(python3 "$ST" orca-exe)"  # the lookup every script shares
 
 # ---- 1. Orca is up ----
 "$ORCA" status --json >/dev/null 2>&1 || die "'$ORCA status' failed: start Orca, or pass --orca <exe>"
@@ -218,8 +214,25 @@ if need:
 if missing:
     nxt.append("Roles with no worker: " + ", ".join(missing) + ". Name the agent type of each role and the "
                "command you will run, wait for one yes, then: bash "
-               f"'{here}/open-agents.sh' --pane '{pane}' --open {plan.get('open_spec') or ''} --next <n>. "
-               "Add each handle to opened[] yourself and rerun on.sh.")
+               f"'{here}/open-agents.sh' --pane '{pane}' --open {plan.get('open_spec') or ''} --next <n> "
+               f"--state '{state}'. It records each new handle in opened[] and roster[]; rerun on.sh.")
+# dispatch.sh refuses a worker whose model roster[] does not record (its tier would be a guess)
+try:
+    with open(state, encoding="utf-8") as f:
+        rows = json.load(f).get("roster")
+except Exception:
+    rows = None
+if not isinstance(rows, list):  # no state file yet (--dry-run): the listing
+    rows = [r for r in roster if r.get("handle") and r.get("agent") and r.get("samePane") and not r.get("self")]
+no_model = [r for r in rows if isinstance(r, dict) and r.get("handle") and not str(r.get("model") or "").strip()]
+if no_model:
+    nxt.append("Workers with no model in roster[]: "
+               + ", ".join(f"{r.get('title') or r['handle']} ({r['handle']})" for r in no_model)
+               + ". dispatch.sh refuses them until it is recorded. Read each worker's model and effort from its "
+               "status line, then run: " + "; ".join(
+                   f"python3 '{here}/orch_state.py' roster-set '{state}' {r['handle']} --model <model> "
+                   "[--effort <effort>]" for r in no_model)
+               + ". Use --model unknown for an agent whose status line shows no model.")
 nxt.append("Auto-compact: for every Claude worker, terminal wait --for tui-idle, then send /autocompact 400k, "
            f"then python3 '{here}/orch_state.py' note-autocompact '{state}' <handle>. Queue the same input to "
            "yourself. In a chat tab, ask the user to type it and note 'self: user'.")

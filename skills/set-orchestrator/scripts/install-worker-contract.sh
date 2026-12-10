@@ -7,16 +7,22 @@
 #     --family ak|ce|superpowers|pstack|none [--orca <exe>] [--force]
 #
 # Method/Context lines come from the "Method and Context lines per skill family" table in
-# references/coordinator-loop.md (single source of truth).
+# references/skill-families.md (single source of truth, data this script parses).
 # Idempotent: when the file exists, only the marked skill/Method/Context blocks are rewritten
 # (the rest stays byte-stable) and nothing is written if they are unchanged. --force rewrites
 # the whole file from references/worker-contract.md.
+# Version: the template's `<!-- worker-contract:vN -->` marker. An installed file with another
+# version is rewritten whole, so a rule that changed outside the marked blocks reaches the pane.
+# Bump N in the template whenever its text outside the marked blocks changes.
+# A file without the version marker or without the three marked blocks (not written by this script) is
+# refused (exit 1), whatever its version: rerun with --force to replace it.
+# Orca executable: --orca, else orch_state.py orca-exe (the lookup every script shares).
 # Also adds `.orca/` to the repo's .git/info/exclude (local only).
-# Exit: 0 installed/updated/unchanged; 2 bad arguments or unparseable files.
+# Exit: 0 installed/updated/unchanged; 1 a file without markers; 2 bad arguments or unparseable files.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PANE=""; SKILL=""; FAMILY=""; FORCE=0; ORCA_EXE="${ORCA_CLI_COMMAND:-orca}"
+PANE=""; SKILL=""; FAMILY=""; FORCE=0; ORCA_EXE=""
 die() { echo "install-worker-contract.sh: $*" >&2; exit 2; }
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -25,10 +31,11 @@ while [ $# -gt 0 ]; do
     --family) FAMILY="${2:-}"; shift 2 ;;
     --orca) ORCA_EXE="${2:-}"; shift 2 ;;
     --force) FORCE=1; shift ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
 done
+[ -n "$ORCA_EXE" ] || ORCA_EXE="$(python3 "$HERE/orch_state.py" orca-exe)"
 [ -n "$PANE" ] || die "--pane is required"
 [ -d "$PANE" ] || die "pane not found: $PANE"
 [ -n "$SKILL" ] || SKILL="$(cd "$HERE/.." && pwd)"
@@ -37,7 +44,7 @@ case "$SKILL" in /*) ;; *) die "--skill must be an absolute path" ;; esac
 case "$FAMILY" in ak|ce|superpowers|pstack|none) ;; *) die "--family must be ak|ce|superpowers|pstack|none" ;; esac
 
 TEMPLATE="$SKILL/references/worker-contract.md"
-TABLE="$SKILL/references/coordinator-loop.md"
+TABLE="$SKILL/references/skill-families.md"
 [ -f "$TEMPLATE" ] || die "template not found: $TEMPLATE"
 [ -f "$TABLE" ] || die "table not found: $TABLE"
 DEST_DIR="$PANE/.orca"
@@ -123,18 +130,28 @@ def block(text, name):
     return m
 
 names = ("skill", "method", "context")
+VERSION = re.compile(r"<!-- worker-contract:v(\d+) -->")
+want_version = VERSION.search(rendered)
+if not want_version:
+    sys.exit(f"install-worker-contract.sh: {template} has no <!-- worker-contract:vN --> version marker")
 if force or not os.path.exists(dest):
     new, status = rendered, ("rewritten (--force)" if os.path.exists(dest) else "installed")
 else:
     cur = open(dest, encoding="utf-8").read()
-    if "<!-- worker-contract:v1 -->" not in cur or not all(block(cur, n) for n in names):
+    have_version = VERSION.search(cur)
+    # a file this script did not write (no version marker, or not the three marked blocks) is never replaced
+    if not have_version or not all(block(cur, n) for n in names):
         sys.exit(f"install-worker-contract.sh: {dest} exists without contract markers; rerun with --force")
-    new = cur
-    for n in names:
-        want = block(rendered, n).group(2)
-        m = block(new, n)
-        new = new[:m.start(2)] + want + new[m.end(2):]
-    status = "unchanged" if new == cur else "updated (skill/Method/Context blocks)"
+    if have_version.group(1) != want_version.group(1):
+        # the rules outside the marked blocks changed: the whole file is the template's again
+        new, status = rendered, f"rewritten (contract v{have_version.group(1)} -> v{want_version.group(1)})"
+    else:
+        new = cur
+        for n in names:
+            want = block(rendered, n).group(2)
+            m = block(new, n)
+            new = new[:m.start(2)] + want + new[m.end(2):]
+        status = "unchanged" if new == cur else "updated (skill/Method/Context blocks)"
 if status != "unchanged":
     tmp = dest + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:

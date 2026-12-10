@@ -14,8 +14,43 @@ Only `passes` and `evidence` of that item change; step text, ids and specHash ar
 verify-checklist.py checks evidence: "commit <sha>" must exist, file:line must exist and be in
 range, "-> exit N" with N != 0 fails unless it ends with "(expected fail)"; a typed
 "<cmd> -> exit 0" that is not an acceptance command, and plain text, are flagged "unverified".
+
+Progress: in an Orca terminal (ORCA_TERMINAL_HANDLE set) that is the checklist's worker, of a checklist
+that names its Task, a mark also posts the step as a passive note on the active Dispatch:
+`<orca> orchestration task-update --note "step k/N: <step, short>" --from <handle>` (orca from
+orch_state.py orca-exe). Best effort: it waits at most NOTE_TIMEOUT seconds, prints nothing, and never
+changes the exit code or the one JSON line on stdout.
 """
-import argparse, json, os, subprocess, sys
+import argparse, json, os, signal, subprocess, sys
+
+NOTE_TIMEOUT = 5  # seconds a progress note may take before it is dropped
+NOTE_STEP_CHARS = 120
+
+
+def post_progress(data, item_id, passes):
+    """Send "step k/N: <step>" as a task-update note; any failure or a slow Orca is ignored."""
+    handle = os.environ.get("ORCA_TERMINAL_HANDLE", "")
+    items = data.get("items") or []
+    if not handle or not data.get("taskId") or not items or data.get("worker") not in (None, "", handle):
+        return
+    try:
+        k = next(n for n, it in enumerate(items, 1) if str(it.get("id")) == str(item_id))
+        step = " ".join(str(items[k - 1].get("step") or "").split())
+        if len(step) > NOTE_STEP_CHARS:
+            step = step[:NOTE_STEP_CHARS - 3].rstrip() + "..."
+        note = f"step {k}/{len(items)}: {step}" + ("" if passes else " (not passed)")
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import orch_state
+        p = subprocess.Popen([orch_state.orca_exe(), "orchestration", "task-update", "--note", note[:500],
+                              "--from", handle], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            p.wait(timeout=NOTE_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+    except Exception:
+        pass
 
 
 def main():
@@ -62,6 +97,7 @@ def main():
         f.write("\n")
     os.replace(tmp, a.checklist)
     done = sum(1 for i in data["items"] if i.get("passes") and str(i.get("evidence", "")).strip())
+    post_progress(data, a.id, passes)
     print(json.dumps({"ok": True, "id": str(a.id), "passes": passes, "evidence": evidence,
                       "progress": f"{done}/{len(data['items'])}"}, ensure_ascii=False))
     return 0 if passes or a.fail else 1

@@ -11,7 +11,23 @@
 #     [--family ak|ce|superpowers|pstack|none] [--orca <exe>] [--force-checklist] [--resend] [--accept-gate-change] [--dry-run] \
 #     --tier light|standard|heavy|frontier [--tier-override "<reason>"] [--frontier-accepted "<user's words>"] \
 #     [--max-per-context N] [--keep-context "<reason>"] [--role-override "<reason>"] [--allow-overlap "<reason>"] \
-#     (--request <r1>[,<r2>...] | --no-request "<reason>")
+#     [--no-commit] (--request <r1>[,<r2>...] | --no-request "<reason>")
+#
+# Orca executable: --orca, else orch_state.py orca-exe (the lookup every script shares).
+# Input checks (exit 2, nothing created): --change must not hold the Method line ("Method skills you may invoke:
+# /..."; a Task about that line may name it), a contract marker, or a line or sentence of 40 characters or more of
+# the worker contract or of a Method or Context cell of references/skill-families.md, because the pane's contract
+# and the brief already carry them. A plan- Task's Ownership lies under plans/. A retry (--attempt 2 --retry-of)
+# has the failed Task's Ownership and deps, and an --attempt 1 Task may not take the title of a verify_failed Task
+# (that is a retry: --attempt 2 --retry-of <its id>) until a retry of it settled; a verify- title is not checked.
+# A --task of an entry that is a retry keeps its attempt 2 and retry_of without the two flags.
+# Ownership paths compare in one spelling (orch_state.py path_tokens): quotes, a leading ./, a trailing / or /**
+# and a note in parentheses such as "(new file)" are dropped, and plans/../src is src. A glob meets a path under
+# its fixed part (src/**/*.py meets src/app.py).
+# Brief lines the script writes itself: "Branch: <current branch of the pane>", and "Git: commit your work on this
+# branch, do not push, never git add -A" (--no-commit: "Git: do not commit"). A verify- Task also gets a line that
+# says to be skeptical, use the product the way a user does, and pass or fail each item hard.
+# --no-commit: the entry records no_commit, and settle.sh's scope check then reads the pane's uncommitted files too.
 #
 # Request ledger: while the state file has a "requests" key (orchestrator-ask-hook.sh writes one
 # request per user prompt), every dispatch names the user requests it serves with --request, or
@@ -47,10 +63,15 @@
 # (references/model-routing.md). The worker's tier comes from its roster[] model in the state file
 # (orch_state.py model-tier). A different tier exits 5 and lists the roster workers of the Task's
 # tier; --tier-override "<reason>" lets it through and stores the reason as tier_override. --tier is
-# required (exit 2 without it). The entry records tier, model and effort.
+# required (exit 2 without it). A --to worker with no model in roster[] (not in it, or no model there) is
+# exit 5 as well, never a silent "standard": rerun on.sh for a missing handle, record the model with
+# "orch_state.py roster-set <state> <handle> --model <m> [--effort <e>]" (unknown counts as standard), or
+# pass --tier-override "<reason>". The entry records tier, model and effort. A --resend of a Task already in
+# the state is not refused for a worker with no model: it warns and reuses the entry's model, effort and tier.
 # Retry: one only. --attempt 2 needs --retry-of <task id of the failed attempt>, and the worker must
 # not run the same model and effort as that attempt (exit 5; --tier-override "<reason>" lets it
-# through). --attempt 3 or more is exit 2. The entry records retry_of.
+# through). --attempt 3 or more is exit 2. The entry records retry_of, and deps only when the Task is
+# created: a --resend with --deps never changes them.
 # Frontier (fable) is an ordinary tier: the user allows it without a question, so there is no
 # acceptance step. --frontier-accepted "<user's words>" and "orch_state.py accept-frontier" are
 # still accepted and recorded as frontier_quote, but nothing requires them.
@@ -67,15 +88,21 @@
 # Task through (it continues the previous one) and stores keep_context, but only below the hard cap of
 # 6 Tasks since the last reset: from the 7th on, exit 8 has no override and fresh-worker.sh must run.
 # Other agents (codex, grok, antigravity) are not checked. A --resend of a Task already in the state is not blocked by, nor
-# counted with, its own entry.
+# counted with, its own entry. --keep-context, for any agent, is exit 8 when the Ownership shares no path with
+# the last Task that terminal took (orch_state.py keep-context-check); a previous Task without Ownership, or one
+# that started before the terminal's last context reset, is not checked.
 # Exit: 0 dispatched and sent; 4 gate scripts changed (nothing created); 2 bad input; 3 already active (nothing sent); 1 an Orca step failed;
 # 5 Task tier differs from the worker's tier (nothing created); 6 not used any more (was: frontier dispatch without the user's acceptance);
 # 7 the terminal has another open Dispatch (nothing created); 8 the Claude worker's context is full (nothing created);
 # 9 role mismatch (nothing created): a roster worker with role "evaluator" (orch_state.py roster-set --role evaluator)
 # takes only Tasks whose title starts with "verify-", and while the roster has an evaluator a "verify-" Task goes
 # to one. The planner (orch_state.py planner: the first Codex worker that is not the evaluator) takes only Tasks whose
-# title starts with "plan-", as long as another worker that is not the evaluator can build.
-# A verify- Task whose --deps name a Task this terminal did is also a role mismatch.
+# title starts with "plan-", as long as another worker that is not the evaluator can build. While the Run has a
+# planner, a plan- Task goes to it.
+# A verify- Task whose --deps name a Task this terminal did is also a role mismatch. So is one whose --deps name a
+# Task that ran on this worker's known model and effort (sonnet = claude-sonnet-4-5; orch_state.py
+# verify-model-check), but only while another roster worker (not the planner, not a terminal of the deps) runs
+# another known model or effort; with none it goes through with a WARNING. Never for a worker with role evaluator.
 # --role-override "<reason>" lets a mismatch through and stores role_override. No evaluator and no planner: no check.
 # 10 path overlap (nothing created): the Ownership meets the Ownership or Protected paths of an open Task of
 # another terminal, or the Protected paths meet its Ownership (orch_state.py overlap). Chain it with --deps,
@@ -94,7 +121,7 @@ MAX_CTX=""; MAX_GIVEN=0; KEEP_CONTEXT=""; KEEP_GIVEN=0
 HARD_CTX=6  # Tasks one Claude context may take since its last reset; --keep-context stops working here
 RETRY_OF=""; OVERLAP_OK=""; OVERLAP_GIVEN=0
 REQ_IDS=(); REQ_RAW=""; REQ_GIVEN=0; NO_REQUEST=""; NO_REQ_GIVEN=0
-WAVE=1; ATTEMPT=1; FAMILY=""; ORCA=""; FORCE_CL=0; DRY=0; RESEND=0; ACCEPT_GATE=()
+WAVE=1; ATTEMPT=1; ATTEMPT_GIVEN=0; FAMILY=""; ORCA=""; FORCE_CL=0; DRY=0; RESEND=0; ACCEPT_GATE=(); NO_COMMIT=0
 ITEMS=(); PROT=(); ACC=()
 die() { echo "dispatch.sh: $*" >&2; exit 2; }
 while [ $# -gt 0 ]; do
@@ -117,7 +144,7 @@ while [ $# -gt 0 ]; do
     --agent) AGENT="${2:-}"; shift 2 ;;
     --agent-title) AGENT_TITLE="${2:-}"; shift 2 ;;
     --wave) WAVE="${2:-}"; shift 2 ;;
-    --attempt) ATTEMPT="${2:-}"; shift 2 ;;
+    --attempt) ATTEMPT="${2:-}"; ATTEMPT_GIVEN=1; shift 2 ;;
     --retry-of) RETRY_OF="${2:-}"; shift 2 ;;
     --allow-overlap) OVERLAP_OK="${2:-}"; OVERLAP_GIVEN=1; shift 2 ;;
     --request) REQ_RAW="$REQ_RAW
@@ -135,7 +162,8 @@ ${2:-}"; REQ_GIVEN=1; shift; [ $# -eq 0 ] || shift ;;
     --role-override) ROLE_OVERRIDE="${2:-}"; ROLE_GIVEN=1; shift 2 ;;
     --max-per-context) MAX_CTX="${2:-}"; MAX_GIVEN=1; shift 2 ;;
     --keep-context) KEEP_CONTEXT="${2:-}"; KEEP_GIVEN=1; shift 2 ;;
-    -h|--help) sed -n '2,84p' "$0"; exit 0 ;;
+    --no-commit) NO_COMMIT=1; shift ;;
+    -h|--help) sed -n '2,111p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
 done
@@ -153,13 +181,8 @@ for t in re.split(r"[,\s]+", sys.stdin.read()):
   done
 fi
 
-# ---- resolve ORCA (SKILL.md section 0) and the state file ----
-if [ -z "$ORCA" ]; then
-  if [ -n "${ORCA_CLI_COMMAND:-}" ]; then ORCA="$ORCA_CLI_COMMAND"
-  elif [ -n "${ORCA_DEV_REPO_ROOT:-}" ]; then ORCA="orca-dev"
-  elif [ "$(uname -s)" = Linux ] && [ -z "${ORCA_TERMINAL_HANDLE:-}" ] && command -v orca-ide >/dev/null 2>&1; then ORCA="orca-ide"
-  else ORCA="orca"; fi
-fi
+# ---- resolve ORCA (the shared lookup) and the state file ----
+[ -n "$ORCA" ] || ORCA="$(python3 "$ST" orca-exe)"
 if [ -z "$STATE" ]; then
   [ -n "$SELF" ] || die "--from <self handle> or --state is required outside an Orca terminal"
   STATE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/${SELF//:/_}.json"  # chat addresses contain ":"
@@ -189,20 +212,34 @@ fi
 if [ -n "$SPEC_FILE" ] && ! grep -qi 'done[- ]when' "$SPEC_FILE"; then
   die "spec file has no Done-when section; the Task spec must carry the same numbered list as the checklist"
 fi
+CHANGE_ERR="$(python3 "$ST" change-check "$CHANGE" --template "$SKILL/references/worker-contract.md" 2>&1 >/dev/null)" \
+  || die "--change holds $CHANGE_ERR; nothing created. The pane's .orca/worker-contract.md and the brief already carry it: write only what this Task changes, in one or two sentences"
+IS_PLAN=0; case "$(printf '%s' "$TITLE" | tr '[:upper:]' '[:lower:]')" in plan-*) IS_PLAN=1 ;; esac
+IS_VERIFY=0; case "$(printf '%s' "$TITLE" | tr '[:upper:]' '[:lower:]')" in verify-*) IS_VERIFY=1 ;; esac
+if [ "$IS_PLAN" = 1 ]; then
+  NOT_PLANS="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import orch_state
+print(" ".join(p for p in orch_state.path_tokens(sys.argv[2]) if p != "plans" and not p.startswith("plans/")))' "$HERE" "$OWN")"
+  [ -z "$NOT_PLANS" ] || die "a plan- Task writes only its plan, so its Ownership lies under plans/ (outside it: $NOT_PLANS); nothing created. Use --ownership plans/<slug>/outcome.md, or title the Task without plan- when it changes product code"
+fi
 FROM=(); [ "$FROM_GIVEN" = 1 ] && FROM=(--from "$SELF")
-[ -n "$AGENT" ] || AGENT="$(python3 -c 'import json,sys
-for r in json.load(open(sys.argv[1])).get("roster") or []:
-    if r.get("handle")==sys.argv[2]: print(r.get("agent","")); break' "$STATE" "$TO" 2>/dev/null)"
+[ -n "$AGENT" ] || AGENT="$(python3 "$ST" worker-info "$STATE" "$TO" agent 2>/dev/null || true)"
 [ -n "$AGENT_TITLE" ] || AGENT_TITLE="$(python3 "$ST" roster-title "$STATE" "$TO" 2>/dev/null || true)"
 [ -n "$AGENT_TITLE" ] || AGENT_TITLE="${AGENT:-worker}"
 
 # ---- guards (nothing is created before they pass): input, open dispatch, context, tier, frontier ----
 case "$TIER" in light|standard|heavy|frontier) ;; *) die "--tier light|standard|heavy|frontier is required (got '$TIER'): model-routing.md, Tiers" ;; esac
 [ "$OVERLAP_GIVEN" = 0 ] || [ -n "$OVERLAP_OK" ] || die "--allow-overlap needs a non-empty reason"
+# a Task that is already a retry stays one: its resend takes attempt and retry_of from its entry
+if [ "$ATTEMPT_GIVEN" = 0 ] && [ -z "$RETRY_OF" ] && [ -n "$TASK" ]; then
+  _of="$(python3 "$ST" get "$STATE" "$TASK" retry_of 2>/dev/null || true)"
+  [ -z "$_of" ] || { ATTEMPT=2; RETRY_OF="$_of"; }
+fi
 case "$ATTEMPT" in 1) [ -z "$RETRY_OF" ] || die "--retry-of needs --attempt 2" ;;
   2) [ -n "$RETRY_OF" ] || die "--attempt 2 needs --retry-of <task id of the failed attempt>"
      python3 "$ST" get "$STATE" "$RETRY_OF" >/dev/null 2>&1 || die "--retry-of $RETRY_OF: no such Task in the state file" ;;
   *) die "--attempt $ATTEMPT: one retry only; a second failure stops the Task (coordinator-loop.md, Failed Task retry)" ;; esac
+RETRY_ERR="$(python3 "$ST" retry-check "$STATE" --title "$TITLE" --attempt "$ATTEMPT" --retry-of "$RETRY_OF" \
+  --own "$OWN" --deps "$DEPS" --task "$TASK" 2>&1 >/dev/null)" || die "$RETRY_ERR; nothing created"
 [ "$OVERRIDE_GIVEN" = 0 ] || [ -n "$TIER_OVERRIDE" ] || die "--tier-override needs a non-empty reason"
 [ "$QUOTE_GIVEN" = 0 ] || [ -n "$FRONTIER_QUOTE" ] || die "--frontier-accepted needs the user's words (non-empty)"
 [ "$ROLE_GIVEN" = 0 ] || [ -n "$ROLE_OVERRIDE" ] || die "--role-override needs a non-empty reason"
@@ -247,6 +284,13 @@ if [ -n "$OPEN" ]; then
   exit 7
 fi
 
+# --keep-context means "this Task continues the previous one": only on files that Task owned
+if [ -n "$KEEP_CONTEXT" ]; then
+  KEEP_ERR="$(python3 "$ST" keep-context-check "$STATE" "$TO" --own "$OWN" ${EXCLUDE[@]+"${EXCLUDE[@]}"} 2>&1 >/dev/null)" || {
+    echo "dispatch.sh: $KEEP_ERR; nothing created. Drop --keep-context: a Task on other files is a new Task. If $AGENT_TITLE then took its limit of Tasks per context, send the Task to another worker, or (a Claude worker) give it a fresh context first: bash $HERE/fresh-worker.sh --terminal $TO --state $STATE" >&2
+    exit 8; }
+fi
+
 W_AGENT="$(python3 "$ST" worker-info "$STATE" "$TO" agent 2>/dev/null || true)"; [ -n "$W_AGENT" ] || W_AGENT="$AGENT"
 case "$W_AGENT" in
   claude*)
@@ -267,13 +311,36 @@ esac
 W_MODEL="$(python3 "$ST" worker-info "$STATE" "$TO" model 2>/dev/null || true)"
 W_EFFORT="$(python3 "$ST" worker-info "$STATE" "$TO" effort 2>/dev/null || true)"
 W_TIER="$(python3 "$ST" model-tier "$W_MODEL")"
+# a resend of a Task already in the state: with no model in roster[], what its entry recorded still holds
+REUSED=0
+if [ -z "$W_MODEL" ] && [ "$RESEND" = 1 ] && [ -n "$TASK" ]; then
+  E_MODEL="$(python3 "$ST" get "$STATE" "$TASK" model 2>/dev/null || true)"
+  E_TIER="$(python3 "$ST" get "$STATE" "$TASK" tier 2>/dev/null || true)"
+  if [ -n "$E_MODEL" ] || [ -n "$E_TIER" ]; then
+    REUSED=1; W_MODEL="$E_MODEL"; W_EFFORT="$(python3 "$ST" get "$STATE" "$TASK" effort 2>/dev/null || true)"
+    W_TIER="${E_TIER:-$(python3 "$ST" model-tier "$W_MODEL")}"
+    echo "dispatch.sh: WARNING worker $AGENT_TITLE ($TO) has no model in roster[]; the resend of $TASK reuses model '${W_MODEL:-unknown}' effort '${W_EFFORT:-default}' tier $W_TIER from its entry. Record the worker's model before its next Task (read it from the worker's status line): python3 $ST roster-set $STATE $TO --model <model> [--effort <effort>]" >&2
+  fi
+fi
 ACCEPTED_QUOTE="$FRONTIER_QUOTE"
 if [ -z "$ACCEPTED_QUOTE" ] && [ -n "$TASK" ]; then ACCEPTED_QUOTE="$(python3 "$ST" frontier-accepted "$STATE" "$TASK" quote 2>/dev/null || true)"; fi
 IS_FRONTIER=0; { [ "$TIER" = frontier ] || [ "$W_TIER" = frontier ]; } && IS_FRONTIER=1
 [ "$IS_FRONTIER" = 1 ] || ACCEPTED_QUOTE=""
 TIER_OVERRIDE_RAW="$TIER_OVERRIDE"
-if [ -z "$TIER" ]; then
-  echo "dispatch.sh: WARNING no --tier given; the Task's tier was not checked against the worker (${AGENT_TITLE} on '${W_MODEL:-unknown}' = $W_TIER)." >&2
+if [ -z "$W_MODEL" ] && [ "$REUSED" = 0 ]; then
+  # no model recorded: the tier is unknown, never a silent "standard"
+  if [ -n "$TIER_OVERRIDE" ]; then
+    echo "dispatch.sh: tier override accepted ($AGENT_TITLE has no model in roster[]): $TIER_OVERRIDE" >&2
+  else
+    IN_ROSTER="$(python3 -c 'import json, sys
+print(any(isinstance(r, dict) and r.get("handle") == sys.argv[2] for r in json.load(open(sys.argv[1])).get("roster") or []))' "$STATE" "$TO" 2>/dev/null)"
+    if [ "$IN_ROSTER" = True ]; then
+      echo "dispatch.sh: worker $AGENT_TITLE ($TO) has no model in roster[], so its tier is unknown; nothing created. Record it (read it from the worker's status line): python3 $ST roster-set $STATE $TO --model <model> [--effort <effort>], where --model unknown counts as standard. Or pass --tier-override \"<reason>\"." >&2
+    else
+      echo "dispatch.sh: worker $TO is not in roster[] of $STATE, so its model and tier are unknown; nothing created. Rerun on.sh (bash $HERE/on.sh) so the roster lists it, then record its model: python3 $ST roster-set $STATE $TO --model <model> [--effort <effort>], where --model unknown counts as standard. Or pass --tier-override \"<reason>\"." >&2
+    fi
+    exit 5
+  fi
 elif [ "$TIER" != "$W_TIER" ]; then
   if [ -n "$TIER_OVERRIDE" ]; then
     echo "dispatch.sh: tier override accepted ($TIER Task on $W_TIER worker): $TIER_OVERRIDE" >&2
@@ -303,19 +370,21 @@ fi
 
 # role guard: the evaluator checks work and never writes it; the planner plans and never builds
 PLANNER="$(python3 "$ST" planner "$STATE" 2>/dev/null || true)"
-IS_PLAN=0; case "$(printf '%s' "$TITLE" | tr '[:upper:]' '[:lower:]')" in plan-*) IS_PLAN=1 ;; esac
 W_ROLE="$(python3 "$ST" worker-info "$STATE" "$TO" role 2>/dev/null || true)"
 EVALUATORS="$(python3 "$ST" role-workers "$STATE" evaluator 2>/dev/null | paste -sd ',' - | sed 's/,/, /g')"
-IS_VERIFY=0; case "$(printf '%s' "$TITLE" | tr '[:upper:]' '[:lower:]')" in verify-*) IS_VERIFY=1 ;; esac
 ROLE_MSG=""
-if [ -n "$PLANNER" ] && [ "${PLANNER%%$'\t'*}" = "$TO" ] && [ "${PLANNER##*$'\t'}" = locked ] && [ "$IS_PLAN" = 0 ]; then
+P_HANDLE="${PLANNER%%$'\t'*}"; P_TITLE="${PLANNER#*$'\t'}"; P_TITLE="${P_TITLE%%$'\t'*}"
+if [ -n "$PLANNER" ] && [ "$P_HANDLE" = "$TO" ] && [ "${PLANNER##*$'\t'}" = locked ] && [ "$IS_PLAN" = 0 ]; then
   ROLE_MSG="worker $AGENT_TITLE is the planner and takes only Tasks titled plan-<title> (got '$TITLE')"
 elif [ "$W_ROLE" = evaluator ] && [ "$IS_VERIFY" = 0 ]; then
   ROLE_MSG="worker $AGENT_TITLE is the evaluator and takes only Tasks titled verify-<title> (got '$TITLE')"
 elif [ "$W_ROLE" != evaluator ] && [ "$IS_VERIFY" = 1 ] && [ -n "$EVALUATORS" ]; then
   ROLE_MSG="'$TITLE' is a verify Task and worker $AGENT_TITLE is not an evaluator. Evaluators in the roster: $EVALUATORS"
+elif [ "$IS_PLAN" = 1 ] && [ -n "$PLANNER" ] && [ "$P_HANDLE" != "$TO" ]; then
+  ROLE_MSG="'$TITLE' is a plan Task and the Run's planner is $P_TITLE ($P_HANDLE), not $AGENT_TITLE; send it to the planner"
 fi
-# a verify Task never goes back to the worker that did the work it checks (its --deps)
+# a verify Task never goes back to the worker that did the work it checks (its --deps), nor to a worker
+# on the same model and effort, which shares that work's blind spots, while another worker could take it
 if [ -z "$ROLE_MSG" ] && [ "$IS_VERIFY" = 1 ] && [ -n "$DEPS" ]; then
   for dep in $(python3 -c 'import json,sys
 try: print(" ".join(str(x) for x in json.loads(sys.argv[1])))
@@ -324,6 +393,11 @@ except Exception: pass' "$DEPS"); do
       ROLE_MSG="'$TITLE' checks $dep, which worker $AGENT_TITLE did itself; send it to another worker"; break
     fi
   done
+  if [ -z "$ROLE_MSG" ]; then
+    SAME_MODEL="$(python3 "$ST" verify-model-check "$STATE" "$TO" --deps "$DEPS" 2>&1)"
+    if [ $? = 2 ]; then ROLE_MSG="'$TITLE' $SAME_MODEL"
+    elif [ -n "$SAME_MODEL" ]; then echo "dispatch.sh: WARNING '$TITLE' $SAME_MODEL" >&2; fi
+  fi
 fi
 if [ -z "$ROLE_MSG" ]; then
   ROLE_OVERRIDE=""
@@ -399,7 +473,9 @@ GATE_HASH="$(printf '%s' "$GATE_OUT" | python3 -c 'import json,sys; print(json.l
 GATE_SETTLE="$(printf '%s' "$GATE_OUT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["settle"])')"
 
 # ---- 1. Task ----
+CREATED=0
 if [ -z "$TASK" ]; then
+  CREATED=1  # the entry then records deps, also an empty list, so a retry can be compared with them
   DEP_ARGS=(); [ -n "$DEPS" ] && DEP_ARGS=(--deps "$DEPS")
   out="$(orca_json orchestration task-create --spec "$(cat "$SPEC_FILE")" --task-title "$TITLE" ${DEP_ARGS[@]+"${DEP_ARGS[@]}"} ${FROM[@]+"${FROM[@]}"} --json)" || exit 1
   TASK="$(printf '%s' "$out" | python3 "$ST" extract-id task)" || { echo "dispatch.sh: no task id in task-create output: $out" >&2; exit 1; }
@@ -450,10 +526,13 @@ if [ -z "$DISPATCH" ]; then
     upsert "{\"task_id\": $(jstr "$TASK"), \"status\": \"dispatch_failed\", \"spec_hash\": $(jstr "$SPEC_HASH")}"; exit 1; }
   DISPATCH="$(printf '%s' "$out" | python3 "$ST" extract-id dispatch)" || { echo "dispatch.sh: no dispatch id in: $out" >&2; exit 1; }
 fi
-upsert "$(python3 - "$TASK" "$DISPATCH" "$TO" "$AGENT" "$WAVE" "$ATTEMPT" "$SPEC_HASH" "$CHECKLIST" "$REPORT" "$SPEC_COPY" "$PANE" "$AGENT_TITLE" "$(now)" "$GATE_HASH" "$TIER" "$W_MODEL" "$W_EFFORT" "$TIER_OVERRIDE" "$ACCEPTED_QUOTE" "$KEEP_CONTEXT" "$ROLE_OVERRIDE" "$OWN" "$RETRY_OF" "$OVERLAP_OK" "${REQ_IDS[*]:-}" "$SCREEN_ANY" "$NO_REQUEST" ${PROT_ONLY[@]+"${PROT_ONLY[@]}"} <<'PY'
+upsert "$(python3 - "$TASK" "$DISPATCH" "$TO" "$AGENT" "$WAVE" "$ATTEMPT" "$SPEC_HASH" "$CHECKLIST" "$REPORT" "$SPEC_COPY" "$PANE" "$AGENT_TITLE" "$(now)" "$GATE_HASH" "$TIER" "$W_MODEL" "$W_EFFORT" "$TIER_OVERRIDE" "$ACCEPTED_QUOTE" "$KEEP_CONTEXT" "$ROLE_OVERRIDE" "$OWN" "$RETRY_OF" "$OVERLAP_OK" "${REQ_IDS[*]:-}" "$SCREEN_ANY" "$NO_REQUEST" "$DEPS" "$HERE" "$CREATED" "$NO_COMMIT" ${PROT_ONLY[@]+"${PROT_ONLY[@]}"} <<'PY'
 import json, sys
-t, d, to, ag, wave, att, h, cl, rep, spec, pane, base, now, gate, tier, model, effort, override, quote, keep, role_override, own, retry_of, overlap_ok, requests, screen, no_request = sys.argv[1:28]
-protected = [sys.argv[i + 1] for i in range(28, len(sys.argv) - 1) if sys.argv[i] == "--protected"]
+t, d, to, ag, wave, att, h, cl, rep, spec, pane, base, now, gate, tier, model, effort, override, quote, keep, role_override, own, retry_of, overlap_ok, requests, screen, no_request, deps, here, created, no_commit = sys.argv[1:32]
+protected = [sys.argv[i + 1] for i in range(32, len(sys.argv) - 1) if sys.argv[i] == "--protected"]
+sys.path.insert(0, here)
+import orch_state  # noqa: E402
+deps = orch_state.dep_ids(deps) if deps.strip() else []
 entry = {"task_id": t, "dispatch_id": d, "terminal": to, "agent": ag, "wave": int(wave),
          "attempt": int(att), "status": "dispatched", "started": now, "settled": None,
          "spec_hash": h, "checklist": cl, "report": rep, "spec_path": spec, "pane": pane,
@@ -462,9 +541,12 @@ entry = {"task_id": t, "dispatch_id": d, "terminal": to, "agent": ag, "wave": in
 for key, val in (("tier", tier), ("model", model), ("effort", effort), ("tier_override", override),
                  ("frontier_quote", quote), ("keep_context", keep), ("role_override", role_override),
                  ("ownership", own), ("protected", protected), ("retry_of", retry_of), ("overlap_override", overlap_ok),
-                 ("request", requests.split()), ("screen", screen), ("no_request", no_request)):
+                 ("request", requests.split()), ("screen", screen), ("no_request", no_request),
+                 ("no_commit", no_commit == "1")):
     if val:
         entry[key] = val
+if created == "1":
+    entry["deps"] = deps  # the deps the Task was created with, also none; a resend never changes them
 print(json.dumps(entry))
 PY
 )"
@@ -481,7 +563,7 @@ Checklist: $CHECKLIST
 Report: $REPORT
 Skill: $SKILL
 Finish ONLY: bash $SKILL/scripts/orca-done.sh --from $TO --task $TASK --dispatch $DISPATCH --checklist $CHECKLIST --report $REPORT --expect-spec-hash $SPEC_HASH --summary "…"
-Not done or a question: add --not-done "<the part of the spec you did not do>" and --question "<your question>" to that same line, once per item. A summary line does not reach the coordinator.
+Not done or a question: add --not-done "<the part of the spec you did not do>" and --question "<your question>" to that same line, once per item. The gate reads the summary too, so a gap you only name there also stops the Task, without saying exactly what is open.
 === TASK ===
 Goal: $GOAL
 EOF
@@ -504,6 +586,15 @@ Out of scope: $OOS
 Acceptance: $FIRST_ACC
 Done-when: see checklist (mark with: python3 $SKILL/scripts/mark-item.py --checklist $CHECKLIST --id N --evidence "…" or --run "<cmd>")
 EOF
+BRANCH="$(git -C "$PANE" branch --show-current 2>/dev/null || true)"
+[ -n "$BRANCH" ] || { _head="$(git -C "$PANE" rev-parse --short HEAD 2>/dev/null || true)"; [ -z "$_head" ] || BRANCH="(detached HEAD at $_head)"; }
+[ -z "$BRANCH" ] || echo "Branch: $BRANCH" >> "$BRIEF"
+if [ "$NO_COMMIT" = 1 ]; then
+  echo "Git: do not commit and do not push. Leave your changes uncommitted in the working tree; the coordinator commits them." >> "$BRIEF"
+else
+  echo "Git: commit your work on the current branch as you go, but do not push. Never git add -A: add only the paths you changed." >> "$BRIEF"
+fi
+[ "$IS_VERIFY" = 0 ] || echo "Verify: be skeptical. Use the product the way a user does (run it, open the screen, call the endpoint), not only the tests, and pass or fail each Done-when item hard: no partial pass." >> "$BRIEF"
 # pstack skills set disable-model-invocation: Claude Code lets a worker call one only when the message it
 # received holds the command as a separate word, so the brief must carry them (plugin and plain-skill names).
 case "$FAMILY" in

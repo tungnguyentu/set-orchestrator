@@ -20,8 +20,12 @@
 # ran) equal the copy; either difference fails the Task (--allow-gate-change turns the second
 # into a warning when you changed the skill yourself). A missing gate_hash is a failure.
 # Scope: after a passed gate it runs scope-check.py (frozen with the gate). Committed files outside the
-# Task's Ownership fail the Task (errors "scope: ...") until you judged each one and rerun with
+# Task's Ownership (for a Task dispatched with --no-commit, the pane's uncommitted files as well) fail the
+# Task (errors "scope: ...") until you judged each one and rerun with
 # --accept-scope "<reason>", which is stored as verify.scope_accepted. No data for the check: a warning.
+# Files a person must look at even when every check passed (migrations, SQL, deploy, infrastructure, CI,
+# .env: scope-check.py's `critical`) become a "human review: ..." warning and verify.critical.
+# Orca executable: --orca, else orch_state.py orca-exe (the lookup every script shares).
 # Worker's open items: the report (entry.report, read whether or not --no-report is given) may carry
 # notDone[] and questions[] from orca-done.sh --not-done / --question. Any entry there fails the Task
 # (RC=2, error "worker left N item(s) not done or open: ...") until you judged them and rerun with
@@ -50,7 +54,7 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ST="$HERE/orch_state.py"
-TASK=""; SELF="${ORCA_TERMINAL_HANDLE:-${ORCA_AGENT_SESSION_ID:+orca_session_id:$ORCA_AGENT_SESSION_ID}}"; STATE=""; RENAME=0; ACCEPT=1; REPORT_REQ=1; ORCA="${ORCA_CLI_COMMAND:-orca}"
+TASK=""; SELF="${ORCA_TERMINAL_HANDLE:-${ORCA_AGENT_SESSION_ID:+orca_session_id:$ORCA_AGENT_SESSION_ID}}"; STATE=""; RENAME=0; ACCEPT=1; REPORT_REQ=1; ORCA=""
 ALLOW=(); ALLOW_GATE=(); SCOPE_OK=""; SCOPE_GIVEN=0; PARTIAL_OK=""; PARTIAL_GIVEN=0; FOLLOW_UP=""; FOLLOW_GIVEN=0
 ORIG_ARGS=("$@")
 die() { echo "settle.sh: $*" >&2; exit 2; }
@@ -68,10 +72,11 @@ while [ $# -gt 0 ]; do
     --accept-scope) SCOPE_OK="${2:-}"; SCOPE_GIVEN=1; shift 2 ;;
     --accept-partial) PARTIAL_OK="${2:-}"; PARTIAL_GIVEN=1; shift 2 ;;
     --follow-up) FOLLOW_UP="${2:-}"; FOLLOW_GIVEN=1; shift 2 ;;
-    -h|--help) sed -n '2,48p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,52p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
 done
+[ -n "$ORCA" ] || ORCA="$(python3 "$ST" orca-exe)"
 [ -n "$TASK" ] || die "--task is required"
 [ "$SCOPE_GIVEN" = 0 ] || [ -n "$SCOPE_OK" ] || die "--accept-scope needs a non-empty reason"
 [ "$PARTIAL_GIVEN" = 0 ] || [ -n "$PARTIAL_OK" ] || die "--accept-partial needs a reason: what you accept and what you tell the user is missing"
@@ -126,12 +131,24 @@ if [ "$RC" = 0 ]; then
       OUT="$(python3 -c 'import json,sys
 v = json.loads(sys.argv[1].strip().splitlines()[-1]); s = json.loads(sys.argv[2])
 files = ", ".join(f["path"] for f in s["outside"][:10])
+n = len(s["outside"])  # no quotes inside the f-string: Python before 3.12 cannot read them
 v["ok"] = False
-v.setdefault("errors", []).append(f"scope: {len(s["outside"])} committed file(s) outside Ownership: {files}. Judge each one; revert it, or rerun settle.sh with --accept-scope \"<reason>\"")
+v.setdefault("errors", []).append(f"scope: {n} file(s) outside Ownership: {files}. Judge each one; revert it, or rerun settle.sh with --accept-scope \"<reason>\"")
 print(json.dumps(v))' "$OUT" "$SCOPE_JSON")"
       RC=2
-      echo "settle.sh: FAIL - $N_OUT committed file(s) outside the Task's Ownership" >&2
+      echo "settle.sh: FAIL - $N_OUT file(s) outside the Task's Ownership; judge each, then revert it or rerun with --accept-scope \"<reason>\"" >&2
     fi
+    # files a person must look at even when every check passed: a warning in the verify output
+    CRIT_OUT="$(python3 -c 'import json,sys
+lines = sys.argv[1].strip().splitlines()
+v = json.loads(lines[-1]) if lines else {}
+crit = json.loads(sys.argv[2]).get("critical") or []
+if crit:
+    files = ", ".join(c["path"] + (" (" + str(c.get("commit"))[:12] + ")" if c.get("commit") else "") for c in crit[:20])
+    v.setdefault("warnings", []).append(f"human review: {len(crit)} file(s) change the schema, the data, the deploy, the "
+                                        f"infrastructure or CI: {files}. A person looks at each one before you report the Task done")
+    print(json.dumps(v))' "$OUT" "$SCOPE_JSON" 2>/dev/null || true)"
+    [ -z "$CRIT_OUT" ] || OUT="$CRIT_OUT"
   else
     SCOPE_JSON='null'
     echo "settle.sh: WARNING scope not checked (scope-check.py had no data for $TASK)" >&2
@@ -294,6 +311,7 @@ if isinstance(sc, dict):
     patch["verify"]["scope_outside"] = [f.get("path") for f in sc.get("outside") or []]
     if scope_ok and sc.get("outside"):
         patch["verify"]["scope_accepted"] = scope_ok
+    patch["verify"]["critical"] = [f.get("path") for f in sc.get("critical") or []]
 if isinstance(g, dict):
     patch["verify"]["gate"] = {k: g.get(k) for k in ("ok", "hash", "errors", "warnings")}
 try:

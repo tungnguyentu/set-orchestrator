@@ -106,7 +106,8 @@ class TestTierGuard(TierBase):
         self.created_nothing()
 
     def test_unrecognized_model_counts_as_standard(self):
-        self.assertEqual(self.to("term_w4", "--tier", "standard", "--title", "plan-app").returncode, 0)
+        self.assertEqual(self.to("term_w4", "--tier", "standard", "--title", "plan-app",
+                                 "--ownership", "plans/app/outcome.md").returncode, 0)
         self.assertEqual(self.entry()["tier"], "standard")
 
     def test_tier_is_required(self):
@@ -116,10 +117,10 @@ class TestTierGuard(TierBase):
         self.created_nothing()
 
     def test_state_roster_is_the_only_model_source(self):
-        # a handle that is not in the roster has no model, so it is standard
-        r = self.to("term_zz", "--tier", "heavy")
+        # a handle that is not in the roster has no model, so its tier is unknown: refused, never "standard"
+        r = self.to("term_zz", "--tier", "standard")
         self.assertEqual(r.returncode, 5)
-        self.assertIn("'unknown' (tier standard)", r.stderr)
+        self.assertIn("is not in roster[]", r.stderr)
 
 
 class TestRoleGuard(TierBase):
@@ -166,7 +167,7 @@ class TestRoleGuard(TierBase):
         self.set_role("term_w4", "evaluator")
         self.set_role("term_w4", "worker")
         self.assertNotIn("role", rj(self.state)["roster"][3])
-        self.assertEqual(self.to("term_w4", "--title", "plan-app").returncode, 0)
+        self.assertEqual(self.to("term_w4", "--title", "plan-app", "--ownership", "plans/app/outcome.md").returncode, 0)
         self.assertEqual(sh([PY, ST, "roster-set", self.state, "term_w4", "--role", "boss"], SCRIPTS).returncode, 2)
 
     def test_planner_refuses_an_implement_task(self):
@@ -176,7 +177,8 @@ class TestRoleGuard(TierBase):
         self.created_nothing()
 
     def test_planner_takes_a_plan_task(self):
-        self.assertEqual(self.to("term_w4", "--title", "Plan-import flow").returncode, 0)
+        self.assertEqual(self.to("term_w4", "--title", "Plan-import flow", "--ownership", "plans/import/outcome.md").returncode,
+                         0)
         self.assertNotIn("role_override", self.entry())
 
     def test_planner_never_verifies(self):
@@ -224,7 +226,8 @@ class TestRoleGuard(TierBase):
             return f.read()
 
     def test_brief_names_the_pstack_skills_of_a_plan_task(self):
-        self.assertEqual(self.to("term_w4", "--title", "plan-import flow", "--family", "pstack").returncode, 0)
+        self.assertEqual(self.to("term_w4", "--title", "plan-import flow", "--family", "pstack",
+                                 "--ownership", "plans/import/outcome.md").returncode, 0)
         b = self.brief()
         self.assertIn("Plan Task: first /pstack:in-your-own-words", b)
         self.assertIn(" /pstack:sharpen ", b.split("Method skills you may invoke:")[1].splitlines()[0] + " ")

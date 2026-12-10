@@ -2,7 +2,7 @@
 
 Keep low what it costs to get a Task through the gate, not the price of a token. A cheap worker that needs two retries and a manual fix costs more than a stronger worker that passes once. A strong worker on a mechanical Task wastes money the other way. Route by the Task, verify with the gate, and raise the rung only after a failure.
 
-Prices and model names change. Never quote a price from memory. When the user asks what a run costs, read the current price list.
+When the user asks what a run costs, read the current price list. Never quote a price from memory.
 
 ## Tiers
 
@@ -10,44 +10,36 @@ Pick the lowest tier whose description fits the Task. `Tier` goes in the Task sp
 
 | Tier | Task shape | Claude worker | Other agents |
 |---|---|---|---|
-| `light` | Extraction, classification, log or file reading, search across many files, mechanical renames with a test that proves them | `haiku` | their small or fast model |
-| `standard` | Clearly specified change with exact acceptance commands, a routine bug fix with a known cause, or tests for existing code | `sonnet` | their default model |
-| `heavy` | Design decision inside the Task, debugging with an unknown cause, cross-module change, anything the user called risky | `opus` | their strongest model |
-| `frontier` | Large migration or a research-grade problem that `heavy` already failed, or the user asked for it | `fable` | none, use `heavy` |
+| `light` | Extraction, classification, log or file reading, search across many files, mechanical renames with a test that proves them | `haiku` | none, the guard counts their models as `standard` |
+| `standard` | Clearly specified change with exact acceptance commands, a routine bug fix with a known cause, or tests for existing code | `sonnet` | any model that is not Claude |
+| `heavy` | Design decision inside the Task, debugging with an unknown cause, cross-module change, anything the user called risky | `opus` | none, the guard counts their models as `standard` |
+| `frontier` | Large migration or a research-grade problem that `heavy` already failed, or the user asked for it | `fable` | none |
 
-`dispatch.sh --tier` is required. It reads the worker's tier from its `roster[]` model (`orch_state.py model-tier <model>`) and exits 5 on a mismatch. `--tier-override "<reason>"` lets one through. Use it only where this file allows it, such as the nearest idle tier for an agent that cannot switch. Name it in the report. You choose the Task's tier. The script never classifies a Task.
+The tier guard reads the tier from the worker's model id in `roster[]`. An id that holds `haiku`, `sonnet`, `opus` or `fable` gets that tier, whatever the agent. Every other model counts as `standard`. Use `--tier-override "<reason>"` only where this skill allows it. One case: when no worker of the Task's tier is idle, it sends the Task to the nearest idle tier.
 
 The orchestrator session plans, writes specs and verifies. That is `heavy` work, so never run the orchestrator on a `light` model.
 
 ## Frontier without a question
 
-The user allows `fable` without a question. `frontier` is an ordinary tier. Without asking, you may send a `frontier` Task to a `fable` worker or switch a worker to `fable`. The same holds for a retry rung or a subagent. The cost rule still holds: do not start above the tier the Task needs, and move up only after a gate failure. When the user asked for `fable` by name, pass `--frontier-accepted "<their words>"` so the final report shows it.
-
-## Opening workers with a model
-
-`--open` takes `<agent>[:<count>][@<model>[/<effort>]]`, for example `claude:2@sonnet,claude@opus/high,codex`. Store each row's `model` and `effort` in its `roster[]` entry. A terminal the user opened by hand has no row. Read its status line with `terminal read`, or record `unknown`, which `dispatch.sh` treats as `standard`. Without `@model` the agent starts on its default. Say in the report which model each worker used.
+`frontier` is an ordinary tier. The user allows `fable` without a question, for a Task, a retry rung or a subagent. The cost rule still holds: do not start above the tier the Task needs. When the user asked for `fable` by name, pass `--frontier-accepted "<their words>"` so that the final report shows it.
 
 ## Verify first, escalate after
 
-1. Write the Task with observable Done-when items and exact acceptance commands. A Task that nobody can check cannot be routed cheaply.
-2. Send it to an idle worker of the Task's tier. When none is idle, switch an idle Claude worker to that tier's model (next section). When no Claude worker can switch, use the nearest idle tier and say so in the report. Opening a new terminal still needs the user's request.
+1. Write the Task with observable Done-when items and exact acceptance commands. A Task that nobody can verify cannot be routed cheaply.
+2. Send it to an idle worker of the Task's tier. When none is idle, switch an idle Claude worker to that tier's model (next section). When none can switch, use the nearest idle tier and say so in the report. Opening a new terminal still needs the user's request.
 3. Let the gate decide (`settle.sh`). A pass on the first attempt is the cheap path and the normal one.
-4. On a gate failure, the one retry goes up exactly one rung. First choice: the same model with a higher effort, when such a worker is idle. Else the next tier's worker, `frontier` included. `dispatch.sh --attempt 2 --retry-of <failed task>` refuses the same model and effort (exit 5). When no higher rung is open, tell the user what to open (for example `--open claude@opus/high`) and wait.
+4. On a gate failure, the one retry goes up exactly one rung. If a worker on the same model with a higher effort is idle, it is the first choice. Else the next tier's worker, `frontier` included. When no higher rung is open, tell the user what to open (for example `--open claude@opus/high`) and wait.
 5. A second failure stops the Task. Report it with both rungs tried.
 
 Do not start a Task above its tier "to be safe". The retry protects the result, and the tier protects the bill.
 
 ## Changing a model on a running worker
 
-Avoid it in the middle of a Task. A session that changes model rebuilds its prompt cache, and the stronger model's reasoning does not carry over cleanly to a weaker one. Change only at a Task boundary, on an idle Claude terminal whose Dispatch is settled. Prefer the worker with the least context to lose, and one whose model is nearest the target. Run `bash scripts/fresh-worker.sh --terminal <h> --model <name> [--effort <level>]`. Other agents cannot switch in place: open a new terminal with the model, which needs the user's request.
+Avoid it in the middle of a Task. A session that changes model rebuilds its prompt cache, and the stronger model's reasoning does not carry over cleanly to a weaker one. Change only at a Task boundary. Prefer the worker with the least context to lose, and one whose model is nearest the target: `bash scripts/fresh-worker.sh --terminal <h> --model <name> [--effort <level>]`.
 
 ## Handoff, then clear
 
-A `/clear` throws away what the worker knows. So every `/clear` to a worker comes after a handoff file on disk. `fresh-worker.sh` asks for the handoff, checks the file, sends `/clear` (and `/model`, `/effort`), and records the reset. It never clears without a fresh handoff file. When it exits 5 for that reason, leave the worker as it is, use another worker or the nearest tier, and tell the user. When the next Task continues that worker's earlier work, name the handoff file in the brief's `Change:` line so the worker reads it first.
-
-Record each model switch in the final report: worker, from, to, and the Task that needed it.
-
-Why the limit of 3 Tasks per context: a worker's answers get worse as its context fills. A measured Run showed workers with dozens of Tasks on one context and briefs that arrived at 150k to 265k tokens. One handoff per three Tasks costs less than a bloated context.
+`fresh-worker.sh` sends `/clear` only after a fresh handoff file. When the next Task continues that worker's earlier work, name the handoff file in the brief's `Change:` line, so that the worker reads it first. Name each model switch in the final report: worker, from, to, and the Task that needed it.
 
 ## One worker or several
 
@@ -57,21 +49,13 @@ Parallel workers pay off only for large work whose parts are independent and hav
 - Wide, shallow work fans out to several `light` or `standard` workers, with one `heavy` Task to combine and verify. Examples: read many logs, search many files, apply one checked change in many places.
 - A Task under about ten minutes of work is not worth a second worker.
 
-## Subagents inside a worker
-
-A worker that starts its own subagents sets their model explicitly. Defaults differ between versions and can be the session's own expensive model. Search and log reading go to a small model, and the worker keeps the decision.
-
-## Context is not free
-
-A large context window is a limit, not a target. Keep briefs short, keep the `/clear` rule for reused workers, and keep the 400k auto-compact window. Cheap cached input does not repair the quality loss of a bloated context.
-
 ## What to measure
 
-Per Task, in the state file and the final report: tier, worker model and effort, any `tier_override` reason, any frontier quote, attempts, gate result. Per run: Tasks passed on the first attempt, Tasks that needed the retry rung, Tasks stopped. When first-attempt passes on a tier drop, raise that tier's default for this repository and tell the user. When they stay near total, try one tier lower on the next similar Task.
+`orch_state.py report` prints the first-attempt passes per tier. When they drop on a tier, raise that tier's default for this repository and tell the user. When they stay near total, try one tier lower on the next similar Task.
 
 ## Review the harness when a model changes
 
-Every rule in this skill exists because a model once failed without it. A newer model can make a rule dead weight: it still costs tokens and time on every Task and catches nothing. Check each part against the state file and the work log when a roster model changes to a new version. Do the same when the user asks why a Run is slow or costly. Tell the user what you found.
+Every rule in this skill exists because a model once failed without it. A newer model can make a rule dead weight: it still costs tokens and time on every Task and catches nothing. When a roster model changes to a new version, check each part against the state file and the work log. When the user asks why a Run is slow or costly, do the same. Tell the user what you found.
 
 | Part | The assumption it holds | It still pays when |
 |------|-------------------------|--------------------|

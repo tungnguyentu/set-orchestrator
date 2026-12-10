@@ -74,13 +74,7 @@ MSG
   exit 2
 fi
 
-if [ -z "$ORCA_EXE" ]; then
-  if [ -n "${ORCA_CLI_COMMAND:-}" ]; then ORCA_EXE="$ORCA_CLI_COMMAND"
-  elif [ -n "${ORCA_DEV_REPO_ROOT:-}" ]; then ORCA_EXE=orca-dev
-  elif [ "$(uname -s)" = Linux ] && [ -z "${ORCA_TERMINAL_HANDLE:-}" ] && command -v orca-ide >/dev/null 2>&1; then ORCA_EXE=orca-ide
-  else ORCA_EXE=orca
-  fi
-fi
+[ -n "$ORCA_EXE" ] || ORCA_EXE="$(python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/orch_state.py" orca-exe)"  # the shared lookup
 [ -n "$PANE" ] || PANE="$PWD"
 
 LIST="$($ORCA_EXE terminal list --json 2>/dev/null)" || { echo "self-handle: '$ORCA_EXE terminal list' failed" >&2; exit 5; }

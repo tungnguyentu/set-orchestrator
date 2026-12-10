@@ -29,6 +29,9 @@
   orch_state.py roster-set STATE HANDLE [--model M [--effort E]] [--role evaluator|planner|worker]
                                                  write the worker's new model (and effort) or its role into its
                                                  roster[] entry; an evaluator takes verify-* Tasks only
+  orch_state.py opened-add STATE HANDLE [--agent A] [--title T] [--model M] [--effort E] [--failed]
+                                                 record a terminal open-agents.sh opened: HANDLE in opened[] once
+                                                 and, unless --failed, its roster[] row (created when missing)
   orch_state.py role-workers STATE ROLE          print "title (model)" of each roster worker whose role is ROLE
   orch_state.py planner STATE                    print "handle<TAB>title<TAB>locked|open" of the planner (the worker marked planner, else the first Codex
                                                  worker that is not the evaluator); nothing when there is none.
@@ -83,6 +86,39 @@
                                                 requests were opened while a question was open and then closed
                                                 as no_work, and the median minutes a request stays open. It
                                                 reads the ledger and changes nothing in it
+  orch_state.py retry-check STATE --title T --attempt N [--retry-of ID] --own "<Ownership>" [--deps JSON] [--task ID]
+                                                 exit 2 with the reason when a retry's Ownership or deps differ
+                                                 from the failed Task's, or when an --attempt 1 Task takes the
+                                                 title of a verify_failed Task (not once a retry of it settled,
+                                                 and never for a verify- title). Paths compare in one spelling:
+                                                 ./src/app.py, 'src/app.py' and src/lib/** are src/app.py and
+                                                 src/lib/, a note such as "(new file)" is dropped
+  orch_state.py keep-context-check STATE HANDLE --own "<Ownership>" [--exclude TASK]
+                                                 exit 2 with the reason when the Ownership shares no path with
+                                                 the last Task the terminal took (nothing to compare, or a context
+                                                 reset after that Task started: exit 0). A glob meets a path
+                                                 under its fixed part (src/**/*.py meets src/app.py)
+  orch_state.py change-check TEXT [--template PATH]
+                                                 exit 2 with the reason when a --change text holds the Method
+                                                 line ("Method skills you may invoke: /..."), a contract marker,
+                                                 or a line or sentence of 40 characters or more of the worker
+                                                 contract (PATH) or of a Method or Context cell of the
+                                                 skill-families.md next to it
+  orch_state.py verify-model-check STATE HANDLE --deps JSON
+                                                 a verify Task for HANDLE whose deps ran on the worker's model
+                                                 and effort (sonnet = claude-sonnet-4-5): exit 2 with the reason
+                                                 while another roster worker (not the planner, not a terminal of
+                                                 the deps) runs another known model or effort; else a warning
+                                                 on stdout and exit 0. Never for the evaluator
+  orch_state.py report STATE                     print the final-report data: one row per Task, first-attempt
+                                                 passes per tier, overrides and accepted reasons, abandons,
+                                                 open and partial requests, open questions, a line when no
+                                                 verify-regression-* Task is settled, and a "reflect" line
+                                                 when a Task was retried
+  orch_state.py orca-exe                         print the Orca executable: $ORCA_CLI_COMMAND, else orca-dev
+                                                 with $ORCA_DEV_REPO_ROOT, else orca-ide on Linux outside an
+                                                 Orca terminal when it is installed, else orca. Every script
+                                                 that calls Orca uses it unless its --orca flag names one
   orch_state.py extract-id KIND < orca.json     print result.<KIND>.id (KIND = task | dispatch | run)
   orch_state.py parse-done-when SPEC_FILE        print the numbered Done-when items, one per line
   orch_state.py gate-snapshot STATE SCRIPTS_DIR [--accept-gate-change]
@@ -95,7 +131,7 @@ The state file is ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/<self>.json (
 worktree, so workers do not write it). Updates take an exclusive lock and replace atomically,
 so parallel dispatch.sh calls in one wave do not lose entries.
 """
-import datetime, hashlib, json, os, re, shutil, sys, time, fnmatch
+import datetime, hashlib, json, os, posixpath, re, shutil, sys, time, fnmatch
 
 try:
     import fcntl
@@ -164,8 +200,23 @@ def model_tier(model):
     return "standard"
 
 
+def model_family(model):
+    """The model, for comparing two workers: the MODEL_TIERS name in it (sonnet and claude-sonnet-4-5 are
+    both "sonnet"), else the lower-case name itself; "" when it is missing or "unknown"."""
+    m = str(model or "").strip().lower()
+    if m in ("", "unknown"):
+        return ""
+    return next((needle for needle, _ in MODEL_TIERS if needle in m), m)
+
+
+def roster_rows(state):
+    """The roster[] rows that are objects. A row of another shape is skipped wherever the roster is read."""
+    rows = state.get("roster")
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
 def roster_entry(state, handle):
-    for r in state.get("roster") or []:
+    for r in roster_rows(state):
         if r.get("handle") == handle:
             return r
     return {}
@@ -178,7 +229,7 @@ def planner(state):
     locked is False when no other worker could build (every other worker is the evaluator, or there
     is none): then the planner also takes implement Tasks. (None, False) when the roster has no such worker.
     """
-    roster = [r for r in state.get("roster") or [] if isinstance(r, dict) and r.get("handle")]
+    roster = [r for r in roster_rows(state) if r.get("handle")]
     marked = [r for r in roster if r.get("role") == "planner"]
     for r in marked[:1] or roster:
         kind = str(r.get("agent") or r.get("title") or "").lower()
@@ -187,16 +238,38 @@ def planner(state):
     return None, False
 
 
+PATH_NOTE = re.compile(r"(^|\s)\([^()]*\)")  # "(new file)" after a path; app/(group)/page.tsx is a path
+
+
 def path_tokens(text):
-    """Paths in an Ownership or Protected value: separated by commas or spaces, without a trailing slash."""
-    return [p.strip().rstrip("/") for p in re.split(r"[,\s]+", str(text or "")) if p.strip().rstrip("/")]
+    """Paths in an Ownership or Protected value, separated by commas or spaces, each in one spelling:
+    quotes, a leading ./, a trailing / or /** and a note in parentheses such as "(new file)" are dropped,
+    and plans/../src/app.py is src/app.py. Every comparison of Ownership paths reads them through here."""
+    out = []
+    for p in re.split(r"[,\s]+", PATH_NOTE.sub(" ", str(text or ""))):
+        p = p.strip("'\"`")
+        if p:
+            p = posixpath.normpath(p)
+            out.append(re.sub(r"(?:/\*\*)+$", "", p) or p)
+    return out
+
+
+def glob_prefix(path):
+    """The fixed part of a glob, the segments before the first one with * or ?: src/**/*.py gives src.
+    A path that is no glob is its own fixed part."""
+    parts = path.split("/")
+    i = next((i for i, s in enumerate(parts) if "*" in s or "?" in s), len(parts))
+    return "/".join(parts[:i])
 
 
 def paths_meet(a, b):
-    """True when one path is the other, lies under it, or one of them is a glob that matches the other."""
-    if a == b or a.startswith(b + "/") or b.startswith(a + "/"):
+    """True when one path is the other, lies under it, or one of them is a glob that matches the other.
+    A glob also compares by its fixed part, so src/**/*.py meets src/app.py and src/lib/. A glob with no
+    fixed part (*.md) compares by matching only."""
+    if a == b or fnmatch.fnmatch(a, b) or fnmatch.fnmatch(b, a):
         return True
-    return fnmatch.fnmatch(a, b) or fnmatch.fnmatch(b, a)
+    a, b = glob_prefix(a), glob_prefix(b)
+    return bool(a and b) and (a == b or a.startswith(b + "/") or b.startswith(a + "/"))
 
 
 def overlaps(state, task_id, own, protected):
@@ -321,6 +394,182 @@ def context_reset(path, handle, handoff=None):
     locked_update(path, lambda state: state.setdefault("context_resets", {}).__setitem__(handle, rec))
 
 
+def orca_exe(env=None):
+    """The Orca executable to run when a script's --orca flag names none. The one lookup for every script."""
+    env = os.environ if env is None else env
+    if env.get("ORCA_CLI_COMMAND"):
+        return env["ORCA_CLI_COMMAND"]
+    if env.get("ORCA_DEV_REPO_ROOT"):
+        return "orca-dev"
+    if sys.platform.startswith("linux") and not env.get("ORCA_TERMINAL_HANDLE") and shutil.which("orca-ide"):
+        return "orca-ide"
+    return "orca"
+
+
+def opened_add(path, handle, agent="", title="", model="", effort="", failed=False):
+    """Record a terminal open-agents.sh opened: HANDLE in opened[] once, so `off` closes it, and unless it
+    failed to come up, its roster[] row with the agent, title, model and effort it was started with."""
+    def mutate(state):
+        for key in ("opened", "roster"):  # null or another shape: start the list
+            if not isinstance(state.get(key), list):
+                state[key] = []
+        if handle not in state["opened"]:
+            state["opened"].append(handle)
+        if failed:
+            return
+        row = roster_entry(state, handle)
+        if not row:
+            row = {"handle": handle}
+            state["roster"].append(row)
+        for key, val in (("agent", agent), ("title", title), ("model", model), ("effort", effort)):
+            if val:
+                row[key] = val
+    locked_update(path, mutate)
+
+
+def dep_ids(value):
+    """The Task ids of a --deps JSON array (or of a list), sorted; [] for nothing."""
+    items = value
+    if not isinstance(value, list):
+        try:
+            items = json.loads(value) if str(value or "").strip() else []
+        except ValueError:
+            items = [value]
+    return sorted({str(x) for x in items}) if isinstance(items, list) else [str(items)]
+
+
+def retry_error(state, title, attempt, retry_of, own, deps, task=None):
+    """Why this dispatch is not a clean retry, or "" when it is.
+
+    A retry does the failed Task again, so its Ownership and deps are the failed Task's. A new attempt-1
+    Task with the title of a verify_failed Task is that same Task again without the retry limit, unless
+    a retry of that Task settled (the title is free again) or the title is a verify- title (a check of new
+    work may carry the name of a check that failed)."""
+    if str(attempt) == "2" and retry_of:
+        prev = find_entry(state, retry_of) or {}
+        mine = find_entry(state, task) if task else None
+        if mine is not None and not str(deps or "").strip():
+            # a resend of a Task that exists: its deps were fixed when it was created
+            deps = mine["deps"] if "deps" in mine else prev.get("deps")
+        diffs = []
+        if prev.get("ownership") and set(path_tokens(own)) != set(path_tokens(prev["ownership"])):
+            diffs.append(f"Ownership '{own}' is not {retry_of}'s '{prev['ownership']}'")
+        if "deps" in prev and dep_ids(deps) != dep_ids(prev["deps"]):
+            diffs.append(f"deps {json.dumps(dep_ids(deps))} are not {retry_of}'s {json.dumps(dep_ids(prev['deps']))}")
+        if diffs:
+            return ("a retry does the failed Task again with the same Ownership and deps: " + "; ".join(diffs) +
+                    f". Rerun with --ownership \"{prev.get('ownership') or own}\"" +
+                    (f" --deps '{json.dumps(dep_ids(prev['deps']))}'" if prev.get("deps") else " and no --deps") +
+                    ". Work outside that Ownership is a new Task with its own title")
+    if str(attempt) == "1" and not is_verify_title(title):
+        want = " ".join(str(title or "").split()).casefold()
+        rows = state.get("dispatches") or []
+        failed = [d for d in rows if isinstance(d, dict) and d.get("status") == "verify_failed"
+                  and str(d.get("task_id")) != str(task or "")
+                  and " ".join(task_title(d).split()).casefold() == want
+                  and (last_attempt(state, d.get("task_id"))[1] or {}).get("status") != "settled"]
+        if failed:
+            first = failed[0]["task_id"]
+            return (f"'{title}' is the title of {first}, which failed its gate. Another attempt at it is a retry: "
+                    f"use --attempt 2 --retry-of {first} on another model or effort, or give a different Task its own "
+                    "title")
+    return ""
+
+
+def previous_task(state, handle, exclude=None):
+    """The last dispatch that reached the terminal (latest start, then latest entry), other than exclude."""
+    epoch = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+    rows = [(parse_ts(d.get("started")) or epoch, i, d) for i, d in enumerate(state.get("dispatches") or [])
+            if isinstance(d, dict) and d.get("terminal") == handle and d.get("status") not in NOT_STARTED_STATUSES
+            and str(d.get("task_id")) != str(exclude)]
+    return max(rows, key=lambda r: (r[0], r[1]))[2] if rows else None
+
+
+def keep_context_error(state, handle, own, exclude=None):
+    """Why --keep-context does not fit, or "": the Task continues the previous one only on the same files.
+    A context reset after the previous Task started leaves nothing to continue, so nothing to refuse."""
+    prev = previous_task(state, handle, exclude)
+    theirs = path_tokens((prev or {}).get("ownership"))
+    if not theirs or any(paths_meet(a, b) for a in path_tokens(own) for b in theirs):
+        return ""
+    resets = state.get("context_resets") if isinstance(state.get("context_resets"), dict) else {}
+    reset = parse_ts((resets.get(handle) or {}).get("at"))
+    started = parse_ts(prev.get("started"))
+    if reset is not None and (started is None or started <= reset):
+        return ""
+    return (f"--keep-context says this Task continues the worker's previous one, but its Ownership '{own}' shares "
+            f"no path with {prev.get('task_id')} ('{prev.get('ownership')}'), the last Task this worker took")
+
+
+CONTRACT_TEXT_MIN = 40  # a sentence or line of the worker contract this long is never written by chance
+METHOD_LINE = re.compile(r"method skills you may invoke:\s*/")  # the line itself, not a Task that names it
+
+
+def contract_texts(template):
+    """The lines and sentences of the worker contract (TEMPLATE) and of the Method and Context cells of
+    skill-families.md next to it, each CONTRACT_TEXT_MIN characters or longer, in the form change_error
+    compares: whitespace collapsed, backticks dropped, case folded."""
+    lines = []
+    if template and os.path.isfile(template):
+        with open(template, encoding="utf-8") as f:
+            lines += [ln for ln in f if not ln.lstrip().startswith(("#", "<!--"))]
+        families = os.path.join(os.path.dirname(template), "skill-families.md")
+        if os.path.isfile(families):
+            with open(families, encoding="utf-8") as f:
+                lines += [c for row in f if row.startswith("| `") for c in row.strip().strip("|").split("|")[1:3]]
+    out = []
+    for line in lines:
+        s = " ".join(re.sub(r"^\s*(?:[-*]|\d+\.)\s+", "", line).replace("`", "").split()).casefold()
+        out += [p for p in [s] + re.split(r"(?<=[.!?])\s+", s) if len(p) >= CONTRACT_TEXT_MIN and "{{" not in p]
+    return out
+
+
+def change_error(change, template=None):
+    """What a --change text repeats of the worker contract, or "". The pane's contract and the brief
+    already carry it, so a pasted copy only makes the brief long and lets the two drift apart."""
+    low = " ".join(str(change or "").replace("`", "").split()).casefold()
+    if METHOD_LINE.search(low):
+        return "the Method line ('Method skills you may invoke: /...')"
+    if "<!-- worker-contract" in low:
+        return "a marker of the worker contract ('<!-- worker-contract')"
+    for s in contract_texts(template):
+        if s in low:
+            return f"text of the worker contract or of skill-families.md ('{s[:60]}...')"
+    return ""
+
+
+def verify_model_check(state, handle, deps):
+    """(refusal, warning) for a verify Task sent to HANDLE whose deps ran on the worker's own model and
+    effort, a worker that shares that work's blind spots. ("", "") when the models differ, a model is not
+    known, or HANDLE is the evaluator (the user chose that worker for the checks).
+
+    Refused only while another roster worker could take it on another known model and effort: not
+    HANDLE, not the planner, not a terminal of the deps, not on the model and effort of any dep. With
+    none, a warning: the check goes ahead on the same model."""
+    me = roster_entry(state, handle)
+    pair = lambda r: (model_family(r.get("model")), str(r.get("effort") or "").strip().lower())  # noqa: E731
+    if me.get("role") == "evaluator" or not pair(me)[0]:
+        return "", ""
+    rows = [(t, find_entry(state, t) or {}) for t in dep_ids(deps)]
+    same = [(t, d) for t, d in rows if pair(d) == pair(me)]
+    if not same:
+        return "", ""
+    planner_row, _ = planner(state)
+    busy = {handle, (planner_row or {}).get("handle")} | {d.get("terminal") for _, d in rows}
+    taken = {pair(d) for _, d in rows}
+    others = [r for r in roster_rows(state)
+              if r.get("handle") not in busy and pair(r)[0] and pair(r) not in taken]
+    t, d = same[0]
+    what = (f"checks {t}, which ran on model '{d.get('model')}' effort '{d.get('effort') or 'default'}', and "
+            f"{me.get('title') or handle} runs the same model and effort")
+    if others:
+        names = ", ".join(f"{r.get('title') or r.get('handle')} ({r.get('handle')}, {r.get('model')}"
+                          + (f" {r['effort']}" if r.get("effort") else "") + ")" for r in others)
+        return f"{what}; send it to a worker on another model or effort: {names}", ""
+    return "", (f"{what}, and no other roster worker runs another model or effort, so the check goes ahead on "
+                "the same one. For a second view next time, open a worker on another model with open-agents.sh")
+
+
 def roster_set(path, handle, model=None, effort=None, role=None):
     """Write the model (and effort) a worker now runs on, or its role, into its roster[] entry."""
     found = []
@@ -333,8 +582,8 @@ def roster_set(path, handle, model=None, effort=None, role=None):
             if effort:
                 r["effort"] = effort
             if role == "planner":  # one planner per Run
-                for o in state.get("roster") or []:
-                    if isinstance(o, dict) and o.get("role") == "planner":
+                for o in roster_rows(state):
+                    if o.get("role") == "planner":
                         o.pop("role", None)
             if role in ("evaluator", "planner"):
                 r["role"] = role
@@ -960,6 +1209,67 @@ def request_stats(state):
     }
 
 
+# ---- the final report --------------------------------------------------------------------------
+TIER_ORDER = ("light", "standard", "heavy", "frontier")
+# (entry key, label) of every override and accepted reason a dispatch or a settle can store
+OVERRIDE_KEYS = (("tier_override", "tier override"), ("role_override", "role override"),
+                 ("overlap_override", "overlap override"), ("keep_context", "kept context"),
+                 ("frontier_quote", "frontier accepted"))
+VERIFY_KEYS = (("scope_accepted", "scope accepted"), ("partial_accepted", "partial accepted"),
+               ("follow_up", "follow-up Task"))
+
+
+def report_lines(state):
+    """The data of the Run's final report, as plain text lines in a stable order (dispatch order)."""
+    rows = [d for d in state.get("dispatches") or [] if isinstance(d, dict)]
+    cell = lambda v, n=60: one_line(v, n).replace("|", "/") or "-"  # noqa: E731
+    out = [f"Tasks ({len(rows)}): task | title | worker | tier | model | effort | attempt | status"]
+    for d in rows:
+        out.append(" | ".join(cell(v) for v in (d.get("task_id"), task_title(d), d.get("base_title") or d.get("terminal"),
+                                                d.get("tier"), d.get("model"), d.get("effort"), d.get("attempt") or 1,
+                                                d.get("status"))))
+    first = {}
+    for d in rows:
+        if str(d.get("attempt") or 1) == "1" and d.get("status") in ("settled", "verify_failed"):
+            n = first.setdefault(str(d.get("tier") or "-"), [0, 0])
+            n[0] += d.get("status") == "settled"
+            n[1] += 1
+    tiers = [t for t in TIER_ORDER if t in first] + sorted(t for t in first if t not in TIER_ORDER)
+    out.append("First-attempt passes by tier: " + (", ".join(f"{t} {first[t][0]}/{first[t][1]}" for t in tiers)
+                                                   or "none settled yet"))
+    overrides = []
+    for d in rows:
+        v = d.get("verify") if isinstance(d.get("verify"), dict) else {}
+        for src, keys in ((d, OVERRIDE_KEYS), (v, VERIFY_KEYS)):
+            for key, label in keys:
+                if str(src.get(key) or "").strip():
+                    overrides.append(f"- {cell(d.get('task_id'))} {label}: {one_line(src[key], 300)}")
+    out.append(f"Overrides and accepted reasons ({len(overrides)}):")
+    out += overrides
+    gone = [d for d in rows if d.get("status") == "abandoned"]
+    out.append(f"Abandoned ({len(gone)}):")
+    out += [f"- {cell(d.get('task_id'))} {cell(task_title(d))}: {one_line(d.get('abandon_reason'), 300) or '-'} "
+            f"(the user said: \"{one_line(d.get('abandon_user_said'), 200)}\")" for d in gone]
+    reqs = [r for r in state.get("requests") or [] if isinstance(r, dict) and r.get("status") in OPEN_REQUEST_STATUSES]
+    out.append(f"Requests open or partial ({len(reqs)}):")
+    out += [f"- {r.get('id')} [{r.get('status')}] {one_line(r.get('restated') or r.get('text'), 200)}"
+            + (f" | missing: {one_line(r.get('note'), 200)}" if r.get("note") else "") for r in reqs]
+    qs = [q for q in state.get("questions") or [] if isinstance(q, dict) and q.get("status") == "open"]
+    out.append(f"Open questions ({len(qs)}):")
+    out += [f"- {q.get('id')} {one_line(q.get('text'), 300)}" for q in qs]
+    if not any(d.get("status") == "settled" and task_title(d).strip().lower().startswith("verify-regression-")
+               for d in rows):
+        out.append("No verify-regression-* Task is settled: dispatch verify-regression-<run> (the whole test suite, "
+                   "and every feature of the feature map when the Run changed something a user can see) before "
+                   "you report the Run as finished.")
+    retried = [d for d in rows if d.get("retry_of") or str(d.get("attempt") or 1) != "1"]
+    if retried:
+        out.append(f"reflect: {len(retried)} Task(s) needed a retry ("
+                   + ", ".join(f"{cell(d.get('task_id'))} retries {cell(d.get('retry_of'))}" for d in retried)
+                   + "). Find why each first attempt failed, and fix that cause in the spec, the brief or the skill.")
+    return out
+
+
 # ---- gate snapshot ---------------------------------------------------------------------------
 # Workers run as the same OS user in bypass mode, so they can edit this skill's scripts. The
 # coordinator therefore freezes the gate scripts once (trust on first use, at the first
@@ -1210,7 +1520,7 @@ def main(argv):
         print(v if not isinstance(v, (dict, list)) else json.dumps(v))
         return 0
     if cmd == "roster-title":
-        for r in load(argv[2]).get("roster") or []:
+        for r in roster_rows(load(argv[2])):
             if r.get("handle") == argv[3] and r.get("title"):
                 print(r["title"])
                 return 0
@@ -1230,12 +1540,54 @@ def main(argv):
         print(model_tier(r.get("model")) if argv[4] == "tier" else r.get(argv[4]) or "")
         return 0
     if cmd == "tier-workers":
-        for r in load(argv[2]).get("roster") or []:
+        for r in roster_rows(load(argv[2])):
             if model_tier(r.get("model")) == argv[3]:
                 print(f"{r.get('title') or r.get('handle')} ({r.get('model') or 'unknown'})")
         return 0
+    if cmd == "opened-add":
+        opts = {"--agent": "", "--title": "", "--model": "", "--effort": ""}
+        for k in opts:
+            if k in argv[4:]:
+                i = argv.index(k, 4)
+                opts[k] = argv[i + 1] if i + 1 < len(argv) else ""
+        if len(argv) < 4 or not argv[3] or argv[3].startswith("--"):
+            print("opened-add: STATE HANDLE is required", file=sys.stderr)
+            return 2
+        opened_add(argv[2], argv[3], opts["--agent"], opts["--title"], opts["--model"], opts["--effort"],
+                   "--failed" in argv[4:])
+        return 0
+    if cmd in ("retry-check", "keep-context-check", "change-check"):
+        def opt(name, default=""):
+            return argv[argv.index(name) + 1] if name in argv[:-1] else default
+        if cmd == "change-check":
+            err = change_error(argv[2] if len(argv) > 2 else "", opt("--template") or None)
+        elif cmd == "retry-check":
+            err = retry_error(load(argv[2]), opt("--title"), opt("--attempt", "1"), opt("--retry-of"), opt("--own"),
+                              opt("--deps"), opt("--task") or None)
+        else:
+            err = keep_context_error(load(argv[2]), argv[3], opt("--own"), opt("--exclude") or None)
+        if err:
+            print(err, file=sys.stderr)
+            return 2
+        return 0
+    if cmd == "verify-model-check":
+        deps = argv[argv.index("--deps") + 1] if "--deps" in argv[:-1] else ""
+        err, warning = verify_model_check(load(argv[2]), argv[3], deps)
+        if err:
+            print(err, file=sys.stderr)
+            return 2
+        if warning:
+            print(warning)
+        return 0
+    if cmd == "report":
+        for line in report_lines(load(argv[2])):
+            print(line)
+        return 0
+    if cmd == "orca-exe":
+        print(orca_exe())
+        return 0
     if cmd == "role-workers":
-        for r in load(argv[2]).get("roster") or []:
+        for r in roster_rows(load(argv[2])):
             if (r.get("role") or "worker") == argv[3]:
                 print(f"{r.get('title') or r.get('handle')} ({r.get('model') or 'unknown'})")
         return 0

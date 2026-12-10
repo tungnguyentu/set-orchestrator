@@ -370,7 +370,8 @@ class DispatchBase(Repo):
         os.makedirs(self.state_dir)
         self.state = os.path.join(self.state_dir, "term_self.json")
         wj(self.state, {"run_id": "run_1", "self_handle": "term_self", "pane_path": self.repo, "skill_family": "none",
-                   "roster": [{"handle": "term_w1", "agent": "claude", "title": "claude-1"}], "dispatches": []})
+                   "roster": [{"handle": "term_w1", "agent": "claude", "title": "claude-1", "model": "sonnet",
+                               "effort": "medium"}], "dispatches": []})
         self.orca = os.path.join(self.tmp, "fake-orca")
         wr(self.orca, FAKE_ORCA)
         os.chmod(self.orca, os.stat(self.orca).st_mode | stat.S_IEXEC)

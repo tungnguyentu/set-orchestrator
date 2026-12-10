@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Scope check of one Task: which committed files lie outside the Task's Ownership.
+"""Scope check of one Task: which committed files (and, for a --no-commit Task, uncommitted files) lie
+outside the Task's Ownership.
 
-The gate (settle.sh) checks the checklist, the evidence, protected paths and the acceptance commands.
-It does not compare the diff with the Ownership line of the brief. This script does, and it only
-reports: it writes nothing and it is not part of the gate. Run it after settle.sh, in dispatch-loop
-step 5, and judge every file it names.
+The gate (settle.sh) checks the checklist, the evidence, protected paths and the acceptance commands,
+and after a passed gate it runs this script (frozen with the gate): a file outside the Task's Ownership
+fails the Task until the coordinator judged it (settle.sh --accept-scope), and each `critical` file
+becomes a "human review" warning in the verify output and verify.critical in the state. This script
+itself only reports and writes nothing. Run it by hand to see the files before or after a settle.
 
 Usage:
   scope-check.py --task <task id> [--state FILE] [--json]
@@ -13,9 +15,13 @@ What it compares:
   - the commits base..HEAD of the pane, without merge commits, where base is `baseRef` of the Task's
     checklist (the commit the Task started from), made between the Task's `started` time and its
     `settled` time (when the state entry has them). Uncommitted files are not looked at, so the
-    user's own uncommitted work never shows up here.
-  - the Ownership of the Task (from its brief): paths separated by spaces or commas. A path covers
-    itself, everything under it when it is a directory, and anything it matches as a glob.
+    user's own uncommitted work never shows up here, except for a Task dispatched with --no-commit
+    (entry no_commit): its work stays in the working tree, so every file `git status` names (staged,
+    unstaged and untracked, .orca/ left out) counts too, with commit "uncommitted". Files that were
+    already uncommitted before such a Task started show up as well: judge them like the others.
+  - the Ownership of the Task (from its brief): paths separated by spaces or commas, read as
+    orch_state.py path_tokens reads them (./src/app.py is src/app.py, a note in parentheses is dropped).
+    A path covers itself, everything under it when it is a directory, and anything it matches as a glob.
 Workers share one checkout, so base..HEAD can hold commits of other Tasks. A file inside the
 Ownership of another Task that was open at some moment between this Task's start and its settlement
 is counted as that Task's file and listed under `others`, not under `outside`.
@@ -31,10 +37,7 @@ import fnmatch, json, os, re, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import worklog  # noqa: E402  (read-only helpers: state resolution, briefs, entries)
-
-
-def patterns(ownership):
-    return [p.strip().rstrip("/") for p in re.split(r"[,\s]+", str(ownership or "")) if p.strip().rstrip("/")]
+from orch_state import path_tokens as patterns  # noqa: E402  (the one spelling of an Ownership path)
 
 
 def covers(pats, path):
@@ -71,6 +74,23 @@ def commits(pane, base, since="", until=""):
     return res
 
 
+def uncommitted(pane):
+    """[files] that `git status` names in the pane (staged, unstaged, untracked; both paths of a rename),
+    without .orca/; None when git fails."""
+    rc, out = git(pane, "status", "--porcelain", "-z", "--untracked-files=all")
+    if rc != 0:
+        return None
+    files, items = [], out.split("\0")
+    while items:
+        item = items.pop(0)
+        if len(item) > 3:
+            files.append(item[3:])
+            if "R" in item[:2] or "C" in item[:2]:  # -z: the source path of a rename or copy follows
+                src = items.pop(0) if items else ""
+                files += [src] if "R" in item[:2] and src else []
+    return [f for f in files if not f.startswith(".orca/")]
+
+
 def main(argv):
     args = list(argv[1:])
     if not args or args[0] in ("-h", "--help"):
@@ -105,6 +125,14 @@ def main(argv):
     if log is None:
         print(f"scope-check.py: git log {base}..HEAD failed in {pane}", file=sys.stderr)
         return 2
+    n_commits = len(log)
+    if entry.get("no_commit"):
+        work = uncommitted(pane)
+        if work is None:
+            print(f"scope-check.py: git status failed in {pane}", file=sys.stderr)
+            return 2
+        if work:
+            log.append(("uncommitted", work))
     other = []  # Ownership of Tasks that could have committed in the same window
     for t, e in entries.items():
         if t == task or t not in recs:
@@ -127,7 +155,7 @@ def main(argv):
             else:
                 owner = next((t for t, p in other if covers([p], f)), None)
                 (others if owner else outside).setdefault(f, owner or sha)
-    result = {"task": task, "base": base, "commits": len(log), "inside": inside,
+    result = {"task": task, "base": base, "commits": n_commits, "inside": inside,
               "outside": [{"path": p, "commit": c} for p, c in sorted(outside.items())],
               "others": [{"path": p, "task": t} for p, t in sorted(others.items())],
               "critical": [{"path": p, "commit": c} for p, c in sorted(critical.items())]}
@@ -135,10 +163,12 @@ def main(argv):
         print(json.dumps(result, ensure_ascii=False))
         return 0
     n = len(outside)
-    print(f"scope: {n} file(s) outside Ownership in {len(log)} commit(s) since {base[:10]}"
-          f" ({inside} inside, {len(others)} in another Task's Ownership)")
+    where = lambda c: "uncommitted" if c == "uncommitted" else f"commit {c}"  # noqa: E731
+    print(f"scope: {n} file(s) outside Ownership in {n_commits} commit(s) since {base[:10]}"
+          + (" and the working tree" if entry.get("no_commit") else "")
+          + f" ({inside} inside, {len(others)} in another Task's Ownership)")
     for p, c in sorted(outside.items())[:40]:
-        print(f"- {p}  (commit {c})")
+        print(f"- {p}  ({where(c)})")
     if n > 40:
         print(f"- and {n - 40} more; use --json")
     if n:
@@ -148,7 +178,7 @@ def main(argv):
     if critical:
         print(f"human review: {len(critical)} file(s) change the schema, the data, the deploy, the infrastructure or CI:")
         for p, c in sorted(critical.items())[:20]:
-            print(f"- {p}  (commit {c})")
+            print(f"- {p}  ({where(c)})")
         print("Show these files to the user with what they change, and wait for their yes before anything is "
               "migrated, deployed or run against real data. A passed gate does not replace that look.")
     return 0

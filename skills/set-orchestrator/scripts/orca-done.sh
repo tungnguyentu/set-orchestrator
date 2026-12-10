@@ -35,7 +35,7 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ORCA="${ORCA_CLI_COMMAND:-${ORCA_EXE:-orca}}"
+ORCA=""  # --orca, else orch_state.py orca-exe (the lookup every script shares)
 W=""; TASK=""; DISPATCH=""; CHECKLIST=""; REPORT=""; SUBJECT=""; SUMMARY=""
 OUTCOME="succeeded"; SKIP_GATE=0; FB=""; DRY=0; CWD=""; SPEC_HASH=""
 ALLOW=(); NOTES=()
@@ -63,6 +63,7 @@ while [ $# -gt 0 ]; do
     *) die "unknown argument $1" ;;
   esac
 done
+[ -n "$ORCA" ] || ORCA="$(python3 "$HERE/orch_state.py" orca-exe)"
 [ -n "$TASK" ] || die "--task is required"
 [ -n "$CHECKLIST" ] || die "--checklist is required"
 [ -f "$CHECKLIST" ] || die "checklist not found: $CHECKLIST (ask the coordinator; never create your own)"
