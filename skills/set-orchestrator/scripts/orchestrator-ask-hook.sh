@@ -41,17 +41,34 @@
 #   It does not block when: stop_hook_active is true; the turn already ran worklog.py; or the same
 #   question was blocked last time (its hash is in <state dir>/ask-hook/<state file name>.last).
 #   So one question costs at most one more turn, and a question asked after a search costs none.
+#   When the last message asks the user nothing, the same Stop checks the open Dispatches instead: a
+#   dispatch with status dispatched or active, no open questions[] entry, and no background wait among
+#   the session's background_tasks blocks the stop once with a one-line reason that holds the exact
+#   wait command to start with run_in_background: true. A background wait is an unfinished task whose
+#   command runs "orchestration check ... --wait" (orch_state.is_check_wait), or whose command or
+#   description holds both "orchestration check" and "--wait" (a wrapper script stays unseen otherwise,
+#   and a false pass costs nothing here). A task is a string (its command) or an object with the
+#   command under command, cmd or shell.command. A live background wait lets the turn end, because
+#   the harness wakes the session when it returns. Not when stop_hook_active is true, not when the
+#   input has no background_tasks list or holds an unfinished task of another shape (the hook cannot
+#   tell, so it lets the turn end), and not in a Claude session other than the state's (see
+#   orchestrator-guard-hook.sh, "Session"; every Stop binds a pending session, also one that asks or
+#   that a hook continued). The same block is not repeated for the same set of open Dispatches: its
+#   hash is in <state dir>/ask-hook/<state file name>.wait until a Stop (any Stop) sees a live wait or
+#   no open Dispatch. Both checks live in this one script, because Claude Code runs the hooks
+#   of one event in parallel: two scripts could both block the same stop. The question comes first.
+#   Python reads the hook input from stdin, so its size has no limit of the environment.
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ME="${ORCA_TERMINAL_HANDLE:-${ORCA_AGENT_SESSION_ID:+orca_session_id:$ORCA_AGENT_SESSION_ID}}"
 [ -n "$ME" ] || exit 0
 STATE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/${ME//:/_}.json"
 [ -r "$STATE" ] || exit 0
-ORCH_HOOK_INPUT="$(cat)" python3 - "$STATE" "$HERE" 2>/dev/null <<'PY' || true
-import hashlib, json, os, re, subprocess, sys
+IFS= read -r -d '' SRC <<'PY'
+import hashlib, json, os, re, shlex, subprocess, sys
 
-state, here = sys.argv[1], sys.argv[2]
+state, here, me = sys.argv[1], sys.argv[2], sys.argv[3]
 try:
-    d = json.loads(os.environ.get("ORCH_HOOK_INPUT") or "{}")
+    d = json.loads(sys.stdin.read() or "{}")
     if not isinstance(d, dict):
         sys.exit(0)
     with open(state, encoding="utf-8") as f:
@@ -119,6 +136,84 @@ def said(prompt):
         os.replace(tmp, path)
     except Exception:
         pass
+
+
+FINISHED = ("completed", "failed", "killed", "stopped", "cancelled", "canceled", "error", "done", "exited")
+
+
+def waits(tasks, orch_state):
+    """True when an unfinished background task is a wait, False when none is, None when a task of an
+    unknown shape runs (the hook cannot tell). A task in a status it does not know counts as running."""
+    for t in tasks:
+        if isinstance(t, dict) and str(t.get("status") or "").lower() in FINISHED:
+            continue
+        if isinstance(t, str):
+            cmd, desc = t, ""
+        elif isinstance(t, dict):
+            shell = t.get("shell") if isinstance(t.get("shell"), dict) else {}
+            cmd = next((c for c in (t.get("command"), t.get("cmd"), shell.get("command")) if isinstance(c, str)), None)
+            if cmd is None:
+                return None
+            desc = t.get("description") if isinstance(t.get("description"), str) else ""
+        else:
+            return None
+        text = cmd + "\n" + desc
+        if orch_state.is_check_wait(cmd) or ("orchestration check" in text and "--wait" in text):
+            return True
+    return False
+
+
+def wait_missing(tasks, session_id, block=True):
+    """The one-line block reason when a Dispatch is open and no background wait runs for it, else ''.
+
+    tasks is the Stop input's background_tasks. Without that list (an older Claude Code) the hook cannot
+    tell whether a wait runs, so it returns ''. Only in the Claude session the state is bound to. With
+    block=False it only clears the marker when a wait runs or nothing is open, and never blocks."""
+    if not isinstance(tasks, list):
+        return ""
+    try:
+        sys.path.insert(0, here)
+        import orch_state
+        with open(state, encoding="utf-8") as f:
+            st = json.load(f) or {}
+        if not orch_state.session_bound(state, st, session_id):
+            return ""
+        if any(isinstance(q, dict) and q.get("status") == "open" for q in st.get("questions") or []):
+            return ""  # the user owes an answer: the turn ends on the question
+        rows = [x for x in st.get("dispatches") or [] if isinstance(x, dict) and x.get("status") in orch_state.OPEN_STATUSES]
+        mark = os.path.join(os.path.dirname(state), "ask-hook", os.path.basename(state) + ".wait")
+        live = waits(tasks, orch_state) if rows else True
+        if live is None:
+            return ""
+        if live:  # a wait runs, or nothing is open: the next lapse is a new one
+            try:
+                os.remove(mark)
+            except OSError:
+                pass
+            return ""
+        if not block:
+            return ""
+        digest = hashlib.sha256(json.dumps(sorted(str(x.get("task_id")) for x in rows)).encode("utf-8")).hexdigest()
+        try:
+            with open(mark, encoding="utf-8") as f:
+                if f.read().strip() == digest:
+                    return ""  # blocked once already for these open Dispatches
+        except OSError:
+            pass
+        try:
+            os.makedirs(os.path.dirname(mark), exist_ok=True)
+            with open(mark, "w", encoding="utf-8") as f:
+                f.write(digest)
+        except OSError:
+            return ""  # no marker, no block: never risk a loop
+        names = ", ".join(f"{x.get('task_id')} ({x.get('base_title') or x.get('terminal') or 'no worker'})" for x in rows[:4])
+        more = f" and {len(rows) - 4} more" if len(rows) > 4 else ""
+        return (f"Open Dispatch: {names}{more}. Nothing waits for its worker_done, so this session would stop and miss "
+                "it. Start the wait as a background command (run_in_background: true), then end the turn: "
+                f"{shlex.quote(orch_state.orca_exe())} orchestration check --wait --types \"worker_done,escalation,question\" "
+                f"--timeout-ms 540000 --terminal {me}")
+    except Exception:
+        return ""
 
 
 IMAGE_MARK = re.compile(r"\[Image\s*#\d+\]", re.I)
@@ -218,10 +313,25 @@ elif event == "Stop":
             orch_state.question_add(state, par)
     except Exception:
         pass
+    # every Stop binds a pending session, whatever the turn ends on: a flag left set would bind the next
+    # Claude session of this terminal. A wait that runs, or nothing open, resets the wait marker.
+    try:
+        sys.path.insert(0, here)
+        import orch_state
+        with open(state, encoding="utf-8") as f:
+            orch_state.session_bound(state, json.load(f) or {}, d.get("session_id"))
+    except Exception:
+        pass
+    wait_missing(d.get("background_tasks"), d.get("session_id"), block=False)
     # recorded first: a question asked in a turn that a Stop hook continued reaches the user as well
     if d.get("stop_hook_active"):
         sys.exit(0)
-    if not asked or ran_worklog(str(d.get("transcript_path") or "")):
+    if not asked:  # nothing for the user to answer: the turn may end only while a Dispatch is waited for
+        reason = wait_missing(d.get("background_tasks"), d.get("session_id"))
+        if reason:
+            print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
+        sys.exit(0)
+    if ran_worklog(str(d.get("transcript_path") or "")):
         sys.exit(0)
     question = " ".join(asked[-2:])[:900]
     mark = os.path.join(os.path.dirname(state), "ask-hook", os.path.basename(state) + ".last")
@@ -258,4 +368,5 @@ elif event == "Stop":
         reason = detail
     print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
 PY
+python3 -c "$SRC" "$STATE" "$HERE" "$ME" 2>/dev/null
 exit 0

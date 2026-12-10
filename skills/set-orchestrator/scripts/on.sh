@@ -6,7 +6,8 @@
 #         [--orca <exe>] [--dry-run]
 #
 # It confirms Orca is up, finds this session's handle and pane, binds or creates the Run, lists the
-# roster, plans the roles, detects the skill family, writes the state file, marks the planner and
+# roster, plans the roles, detects the skill family, writes the state file with bind_pending (the
+# guard hooks bind this Claude session on their next call), marks the planner and
 # the evaluator, installs the worker contract, and reads the verify-skill reminder. Every step is
 # one of the existing scripts: self-handle.sh, pane-roster.py, roles.py, orch_state.py,
 # install-worker-contract.sh, verify_skill.py.
@@ -44,7 +45,7 @@ while [ $# -gt 0 ]; do
     --skills) need $# --skills; SKILLS="$2"; SKILLS_GIVEN=1; shift 2 ;;
     --orca) need $# --orca; ORCA="$2"; shift 2 ;;
     --dry-run) DRY=1; shift ;;
-    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
 done
@@ -156,6 +157,7 @@ WROTE='null'
 if [ "$DRY" = 0 ]; then
   mkdir -p "$STATE_DIR"
   WROTE="$(python3 "$ST" on-write "$STATE" "$PATCH")" || die "could not write $STATE"
+  python3 "$ST" bind-pending "$STATE" >/dev/null 2>&1 || true  # the hooks bind this Claude session next
   for ROLE in planner evaluator; do
     H="$(printf '%s' "$PLAN" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("set_"+sys.argv[1]) or "")' "$ROLE" 2>/dev/null)"
     [ -n "$H" ] && python3 "$ST" roster-set "$STATE" "$H" --role "$ROLE" >/dev/null 2>&1
@@ -174,7 +176,7 @@ VERIFY=""
 # ---- 9. hooks the user may still be missing ----
 SETTINGS="$CFG/settings.json"
 HOOKS_MISSING=""
-for H in orchestrator-resume-hook.sh orchestrator-ask-hook.sh orchestrator-precompact-hook.sh; do
+for H in orchestrator-resume-hook.sh orchestrator-ask-hook.sh orchestrator-precompact-hook.sh orchestrator-guard-hook.sh; do
   grep -qF "$H" "$SETTINGS" 2>/dev/null || HOOKS_MISSING="$HOOKS_MISSING $H"
 done
 

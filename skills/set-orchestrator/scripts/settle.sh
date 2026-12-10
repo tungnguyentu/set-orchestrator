@@ -26,6 +26,7 @@
 # Files a person must look at even when every check passed (migrations, SQL, deploy, infrastructure, CI,
 # .env: scope-check.py's `critical`) become a "human review: ..." warning and verify.critical.
 # Orca executable: --orca, else orch_state.py orca-exe (the lookup every script shares).
+# Each run sets bind_pending in the state (orch_state.py bind-pending): the hooks bind this Claude session.
 # Worker's open items: the report (entry.report, read whether or not --no-report is given) may carry
 # notDone[] and questions[] from orca-done.sh --not-done / --question. Any entry there fails the Task
 # (RC=2, error "worker left N item(s) not done or open: ...") until you judged them and rerun with
@@ -72,7 +73,7 @@ while [ $# -gt 0 ]; do
     --accept-scope) SCOPE_OK="${2:-}"; SCOPE_GIVEN=1; shift 2 ;;
     --accept-partial) PARTIAL_OK="${2:-}"; PARTIAL_GIVEN=1; shift 2 ;;
     --follow-up) FOLLOW_UP="${2:-}"; FOLLOW_GIVEN=1; shift 2 ;;
-    -h|--help) sed -n '2,52p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,53p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
 done
@@ -87,6 +88,7 @@ if [ -z "$STATE" ]; then
   STATE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/${SELF//:/_}.json"  # chat addresses contain ":"
 fi
 [ -f "$STATE" ] || die "state file not found: $STATE"
+python3 "$ST" bind-pending "$STATE" >/dev/null 2>&1 || true  # only the live orchestrator settles
 python3 "$ST" get "$STATE" "$TASK" >/dev/null || die "no dispatches[] entry for $TASK in $STATE"
 [ -z "$FOLLOW_UP" ] || python3 "$ST" follow-up-check "$STATE" "$TASK" "$FOLLOW_UP" || exit 2
 field() { python3 "$ST" get "$STATE" "$TASK" "$1" 2>/dev/null || true; }

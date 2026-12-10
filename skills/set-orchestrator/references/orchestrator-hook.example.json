@@ -1,5 +1,5 @@
 {
-  "_comment": "OPTIONAL. Orchestrator session only (the Claude session that ran /set-orchestrator on). Merge ONLY the \"hooks\" object into that session's settings.json (e.g. $CLAUDE_CONFIG_DIR/settings.json) and replace <SKILL_DIR> with the absolute path of the set-orchestrator skill directory. Delete this _comment key when copying. SessionStart (orchestrator-resume-hook.sh): after /compact or a resume, prints a reminder that this session is the orchestrator, with its workers (title, agent, model, handle), its open dispatches and its last Tasks. The matcher is a regex over the SessionStart source. UserPromptSubmit and Stop (orchestrator-ask-hook.sh, no matcher): search the pane's Tasks and commits with the words of the user's prompt, and once more before a question reaches the user, and put the hits in the context; a question costs at most one more turn. UserPromptSubmit also saves the user's prompt to <state dir>/user-said/, and SessionStart prints the last 10 back word for word. PreCompact (orchestrator-precompact-hook.sh, no matcher): tells the compaction summary to keep the user's decisions, the open questions and the open Tasks. All of them act only while the Run's state file exists; in every other session they print nothing. You can install the SessionStart entry alone.",
+  "_comment": "OPTIONAL. Orchestrator session only (the Claude session that ran /set-orchestrator on). Merge ONLY the \"hooks\" object into that session's settings.json (e.g. $CLAUDE_CONFIG_DIR/settings.json) and replace <SKILL_DIR> with the absolute path of the set-orchestrator skill directory. Delete this _comment key when copying. SessionStart (orchestrator-resume-hook.sh): after /compact or a resume, prints a reminder that this session is the orchestrator, with its workers (title, agent, model, handle), its open dispatches and its last Tasks. The matcher is a regex over the SessionStart source. UserPromptSubmit and Stop (orchestrator-ask-hook.sh, no matcher): search the pane's Tasks and commits with the words of the user's prompt, and once more before a question reaches the user, and put the hits in the context; a question costs at most one more turn. UserPromptSubmit also saves the user's prompt to <state dir>/user-said/, and SessionStart prints the last 10 back word for word. PreCompact (orchestrator-precompact-hook.sh, no matcher): tells the compaction summary to keep the user's decisions, the open questions and the open Tasks. Stop also blocks an end of turn once while a Dispatch is open and no background check --wait runs for it, and names the wait command. PreToolUse (orchestrator-guard-hook.sh, matcher Edit|Write|MultiEdit|NotebookEdit|Bash): denies an edit of a file inside the pane outside plans/ and .orca/ unless orch_state.py allow-edit recorded the user's words, and denies orchestration check --wait without run_in_background. It runs on every tool call of every session, workers included, and exits before Python in a session that has no state file. The PreToolUse rules and the Stop wait check act only in the Claude session that ran on.sh, dispatch.sh or settle.sh last (state session_id). After /clear or a resume they stay off until one of them runs or status runs orch_state.py bind-pending. All of them act only while the Run's state file exists; in every other session they print nothing. You can install the SessionStart entry alone.",
   "hooks": {
     "SessionStart": [
       {
@@ -41,6 +41,18 @@
           {
             "type": "command",
             "command": "bash <SKILL_DIR>/scripts/orchestrator-precompact-hook.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash <SKILL_DIR>/scripts/orchestrator-guard-hook.sh",
             "timeout": 10
           }
         ]

@@ -19,8 +19,9 @@
 7. Names. Rename this session to `orchestrator` (not in a chat session) and every worker to `<agent>-<n>` in roster order. Then rerun `on.sh`, so `roster[]` holds the titles. Never put Orca's status glyph in a title.
 8. Tell the user. Name the planner and the evaluator, and say that the planner gets no implement Task. For each hook in `hooks_missing`, say once what it costs:
    - `orchestrator-resume-hook.sh`: this session forgets its workers after `/compact`.
-   - `orchestrator-ask-hook.sh`: nothing searches the work log before you ask the user, and nothing fills the request ledger. Add each request yourself with `orch_state.py request-add <state> --text "<the user's words>" [--image]`, because `dispatch.sh` still asks for `--request`.
+   - `orchestrator-ask-hook.sh`: nothing searches the work log before you ask the user, and nothing fills the request ledger. Add each request yourself with `orch_state.py request-add <state> --text "<the user's words>" [--image]`, because `dispatch.sh` still asks for `--request`. Nothing stops you from ending a turn while a Dispatch is open and no background wait runs.
    - `orchestrator-precompact-hook.sh`: a compaction summary may drop the user's decisions.
+   - `orchestrator-guard-hook.sh`: nothing stops you from editing product code yourself or from running `check --wait` in the foreground, where it dies at the 10-minute tool limit.
    Do not edit the settings file unless the user asks.
 
 When a `worker_done` body says a skill is not installed, tell the user and suggest `--skills`.
@@ -29,7 +30,7 @@ Outside an Orca terminal, `run-create`, `run-current`, `send`, `reply`, `task-cr
 
 ## `status`
 
-Read the state file of this self handle. A fresh session outside Orca does not know the handle: `ls "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/"`. One file means that handle. Several files mean you ask the user. When `<pane path>/plans/handoffs/session-handoff.md` is newer than the state file's `started`, read it first. Then run `run-current [--from $SELF]`, `ORCA orchestration worker-list --run <run_id> --json` and the roster. Print the Run, the pane, active and settled dispatches, and who owes a decision. Settle old open dispatches with the frozen `settle.sh` before you dispatch. Use `orch_state.py abandon` only for a Task the user gave up. When the state file is missing, say that the role is not active.
+Read the state file of this self handle. A fresh session outside Orca does not know the handle: `ls "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/"`. One file means that handle. Several files mean you ask the user. Then run `python3 scripts/orch_state.py bind-pending <state>`. After `/clear` or a resume, the guard hook and the Stop wait check are off until `status`, `on` or the next dispatch runs. When `<pane path>/plans/handoffs/session-handoff.md` is newer than the state file's `started`, read it first. Then run `run-current [--from $SELF]`, `ORCA orchestration worker-list --run <run_id> --json` and the roster. Print the Run, the pane, active and settled dispatches, and who owes a decision. Settle old open dispatches with the frozen `settle.sh` before you dispatch. Use `orch_state.py abandon` only for a Task the user gave up. When the state file is missing, say that the role is not active.
 
 ## `off`
 

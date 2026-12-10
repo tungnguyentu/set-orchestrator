@@ -17,7 +17,7 @@ Without the resume hook (`on.sh` lists it in `hooks_missing`), run `status` afte
 
 ## Role rules while active
 
-- Do not edit product code. You may read code, verify diffs, run read-only checks and tests, and answer the user.
+- Do not edit product code. You may read code, verify diffs, run read-only checks and tests, and answer the user. The guard hook denies an edit inside the pane outside `plans/` and `.orca/`. When the user tells you to edit a file yourself, run `orch_state.py allow-edit <state> --path <path> --user-said "<their words>"` first.
 - Only terminals of your pane. Never target another pane, even when an agent type is open only there. Say so.
 - Cost per finished Task, not per token. Give each Task the lowest tier that fits (`model-routing.md`). `frontier` (`fable`) needs no question. Never quote a model price.
 - The user's words are a ledger. The ask hook adds each prompt of 3 or more words to `requests[]`, but not one that starts with `/` or `<`. Before its spec, run `orch_state.py request-restate <state> <id> --text "<which screen, which control, what changes>"` and show that sentence to the user in the same turn. Never report a request done while it is open. Repeat every open `questions[]` entry in each report.
@@ -30,7 +30,7 @@ Without the resume hook (`on.sh` lists it in `hooks_missing`), run `status` afte
 - No `verify-<app>` skill: dispatch `verification-skill-<app>` first, unasked, before any Task that changes what a user sees. Never only report it.
 - A mistake comes back a second time: stop repeating it in briefs. Dispatch a Task that makes it impossible or machine-caught (code, then a lint, type or test, then prose).
 - Read-only side work (search, logs, a diff review) may go to your own subagent.
-- Never send to a busy terminal (`dispatch.sh` does not refuse one) or to a user's live work without permission. Open a terminal only when the user asks, or when `on` fills a role after their yes. Never `ORCA orchestration reset`.
+- Never send to a busy terminal or to a user's live work without permission. `dispatch.sh` refuses a terminal that Orca does not report idle (exit 12, `--send-busy "<reason>"`). Open a terminal only when the user asks, or when `on` fills a role after their yes. Never `ORCA orchestration reset`.
 
 ## Subcommands
 
@@ -44,8 +44,8 @@ Without the resume hook (`on.sh` lists it in `hooks_missing`), run `status` afte
 
 1. Spec. Per Task: Target, Change, Tier (lowest that fits), Constraints, Ownership, Protected paths, Observable acceptance (exact fast commands), Skill, and a numbered Done-when list of 3 to 8 observable items. One concern per Task. UI, API, data and asset Tasks carry the performance checklist (`coordinator-loop.md`). A vague spec makes the worker `ask`.
 2. Pick terminals. `ORCA terminal list --json | python3 scripts/pane-roster.py --pane "<pane>" --self $SELF`. Match the Task's tier to a worker's roster `model`. Switch an idle Claude worker only at a Task boundary (`fresh-worker.sh --model`). A Claude worker that is not in `autocompact[]` gets `/autocompact 400k` before its first brief (`setup.md`, step 6).
-3. Start the wave. `bash scripts/dispatch.sh --from $SELF --to <h> --title "<t>" --spec-file <spec.md> --goal "<user's words>" --change "<1-2 sentences>" --ownership "<paths>" --acceptance "<cmd>" --tier <tier> (--request <id> | --no-request "<reason>")`. `--help` lists the rest. It prints the ids and the frozen `settle` path.
-4. Wait. `ORCA orchestration check --wait --types "worker_done,escalation,question" --timeout-ms 540000 --terminal $SELF` as a background command, never in the foreground. Each check marks its batch handled, so handle every message before the next check. Forward every `question` and `escalation` one at a time and `reply`. Loop until every dispatch is settled. Never end your turn while one is open.
+3. Start the wave. Write the spec under `plans/` or outside the pane. `bash scripts/dispatch.sh --from $SELF --to <h> --title "<t>" --spec-file <spec.md> --goal "<user's words>" --change "<1-2 sentences>" --ownership "<paths>" --acceptance "<cmd>" --tier <tier> (--request <id> | --no-request "<reason>")`. `--help` lists the rest. It prints the ids and the frozen `settle` path.
+4. Wait. `ORCA orchestration check --wait --types "worker_done,escalation,question" --timeout-ms 540000 --terminal $SELF` with `run_in_background: true`. The guard hook denies it in the foreground. Each check marks its batch handled, so handle every message before the next check. Forward every `question` and `escalation` one at a time and `reply`. Loop until every dispatch is settled. Never end your turn while one is open and no wait runs. The ask hook blocks that once.
 5. Verify. Run the printed `settle` (`bash <state dir>/gate/<gate_hash>/settle.sh --from $SELF --task <id> --rename-back`) and follow its errors. Judge every file outside Ownership and every open item before you accept one. Then read the diff, the performance checklist and the Method skill use.
 6. Account for completion. After a merge, run `python3 scripts/clean-worktrees.py --pane <pane> --state <state>`. When a worker's context is above 70 %, run `fresh-worker.sh`. Check your own at every wave boundary: above 70 %, handoff, `/compact`, then `/set-orchestrator status`. Never while a `question` is unanswered.
 7. After 3 empty waits, `ORCA orchestration worker-list --run <run_id> --json`, then each row's `projection.nextAction`.

@@ -11,7 +11,7 @@
 #     [--family ak|ce|superpowers|pstack|none] [--orca <exe>] [--force-checklist] [--resend] [--accept-gate-change] [--dry-run] \
 #     --tier light|standard|heavy|frontier [--tier-override "<reason>"] [--frontier-accepted "<user's words>"] \
 #     [--max-per-context N] [--keep-context "<reason>"] [--role-override "<reason>"] [--allow-overlap "<reason>"] \
-#     [--no-commit] (--request <r1>[,<r2>...] | --no-request "<reason>")
+#     [--send-busy "<reason>"] [--no-commit] (--request <r1>[,<r2>...] | --no-request "<reason>")
 #
 # Orca executable: --orca, else orch_state.py orca-exe (the lookup every script shares).
 # Input checks (exit 2, nothing created): --change must not hold the Method line ("Method skills you may invoke:
@@ -91,9 +91,11 @@
 # counted with, its own entry. --keep-context, for any agent, is exit 8 when the Ownership shares no path with
 # the last Task that terminal took (orch_state.py keep-context-check); a previous Task without Ownership, or one
 # that started before the terminal's last context reset, is not checked.
-# Exit: 0 dispatched and sent; 4 gate scripts changed (nothing created); 2 bad input; 3 already active (nothing sent); 1 an Orca step failed;
+# Exit: 0 dispatched and sent; 4 gate scripts changed (nothing created); 2 bad input (also a flag with no value);
+# 3 already active (nothing sent; tested before 11 and 12, so a worker busy on that Task gets no probe); 1 an Orca step failed;
 # 5 Task tier differs from the worker's tier (nothing created); 6 not used any more (was: frontier dispatch without the user's acceptance);
 # 7 the terminal has another open Dispatch (nothing created); 8 the Claude worker's context is full (nothing created);
+# 12 the terminal is busy (nothing created, see below);
 # 9 role mismatch (nothing created): a roster worker with role "evaluator" (orch_state.py roster-set --role evaluator)
 # takes only Tasks whose title starts with "verify-", and while the roster has an evaluator a "verify-" Task goes
 # to one. The planner (orch_state.py planner: the first Codex worker that is not the evaluator) takes only Tasks whose
@@ -109,6 +111,13 @@
 # or --allow-overlap "<reason>" (stored as overlap_override). The entry records ownership and protected.
 # 11 the terminal is in another pane (nothing created): Orca's worktreePath for --to differs from the pane.
 # Skipped when Orca does not report the path, and in --dry-run.
+# 12 the terminal is busy (nothing created): next, "terminal wait --for tui-idle" gets 10 s, and a timeout refuses the
+# Task. Orca reports tui-idle for Claude Code, Codex, Gemini, Antigravity, OMP, Pi and Grok (names match without
+# case). For any other agent (OpenCode, a terminal with no agent type) it cannot tell idle from busy, so that terminal
+# is not checked and a warning says so. An Orca error other than a timeout is a warning, not a refusal. --send-busy
+# "<reason>" lets a busy terminal through and stores send_busy (orch_state.py report lists it). A send without it
+# clears an earlier send_busy of the Task. A --resend is checked too. Skipped in --dry-run. The wait right before the
+# send (up to 2 minutes, then it sends) stays. Each run but --dry-run sets bind_pending (orch_state.py bind-pending).
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -119,12 +128,14 @@ SELF="${ORCA_TERMINAL_HANDLE:-${ORCA_AGENT_SESSION_ID:+orca_session_id:$ORCA_AGE
 TIER=""; TIER_OVERRIDE=""; FRONTIER_QUOTE=""; OVERRIDE_GIVEN=0; QUOTE_GIVEN=0; ROLE_OVERRIDE=""; ROLE_GIVEN=0
 MAX_CTX=""; MAX_GIVEN=0; KEEP_CONTEXT=""; KEEP_GIVEN=0
 HARD_CTX=6  # Tasks one Claude context may take since its last reset; --keep-context stops working here
-RETRY_OF=""; OVERLAP_OK=""; OVERLAP_GIVEN=0
+RETRY_OF=""; OVERLAP_OK=""; OVERLAP_GIVEN=0; SEND_BUSY=""; SEND_BUSY_GIVEN=0
+IDLE_MS=10000  # how long a terminal gets to report tui-idle before the Task is refused (exit 12)
 REQ_IDS=(); REQ_RAW=""; REQ_GIVEN=0; NO_REQUEST=""; NO_REQ_GIVEN=0
 WAVE=1; ATTEMPT=1; ATTEMPT_GIVEN=0; FAMILY=""; ORCA=""; FORCE_CL=0; DRY=0; RESEND=0; ACCEPT_GATE=(); NO_COMMIT=0
 ITEMS=(); PROT=(); ACC=()
 die() { echo "dispatch.sh: $*" >&2; exit 2; }
 while [ $# -gt 0 ]; do
+  ARGS_LEFT=$#
   case "$1" in
     --to) TO="${2:-}"; shift 2 ;;
     --title) TITLE="${2:-}"; shift 2 ;;
@@ -163,9 +174,12 @@ ${2:-}"; REQ_GIVEN=1; shift; [ $# -eq 0 ] || shift ;;
     --max-per-context) MAX_CTX="${2:-}"; MAX_GIVEN=1; shift 2 ;;
     --keep-context) KEEP_CONTEXT="${2:-}"; KEEP_GIVEN=1; shift 2 ;;
     --no-commit) NO_COMMIT=1; shift ;;
-    -h|--help) sed -n '2,111p' "$0"; exit 0 ;;
+    --send-busy) SEND_BUSY="${2:-}"; SEND_BUSY_GIVEN=1; shift 2 ;;
+    -h|--help) sed -n '2,120p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
+  # a flag that takes a value came last: "shift 2" failed and shifted nothing
+  [ $# -lt "$ARGS_LEFT" ] || die "$1 needs a value: $1 \"<value>\" (dispatch.sh --help lists the flags)"
 done
 
 # ---- request ids: split on commas and on any whitespace, and drop none of them silently ----
@@ -188,6 +202,8 @@ if [ -z "$STATE" ]; then
   STATE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/${SELF//:/_}.json"  # chat addresses contain ":"
 fi
 [ -f "$STATE" ] || die "state file not found: $STATE (run '/set-orchestrator on' first)"
+# only the live orchestrator runs this: the hooks bind its Claude session on their next call
+[ "$DRY" = 1 ] || python3 "$ST" bind-pending "$STATE" >/dev/null 2>&1 || true
 STATE_DIR="$(cd "$(dirname "$STATE")" && pwd)"
 [ -n "$SELF" ] || SELF="$(python3 "$ST" field "$STATE" self_handle 2>/dev/null || true)"
 [ -n "$PANE" ] || PANE="$(python3 "$ST" field "$STATE" pane_path 2>/dev/null || true)"
@@ -229,6 +245,7 @@ FROM=(); [ "$FROM_GIVEN" = 1 ] && FROM=(--from "$SELF")
 # ---- guards (nothing is created before they pass): input, open dispatch, context, tier, frontier ----
 case "$TIER" in light|standard|heavy|frontier) ;; *) die "--tier light|standard|heavy|frontier is required (got '$TIER'): model-routing.md, Tiers" ;; esac
 [ "$OVERLAP_GIVEN" = 0 ] || [ -n "$OVERLAP_OK" ] || die "--allow-overlap needs a non-empty reason"
+[ "$SEND_BUSY_GIVEN" = 0 ] || [ -n "${SEND_BUSY// /}" ] || die "--send-busy needs a reason (non-empty): why this brief may go to a busy terminal"
 # a Task that is already a retry stays one: its resend takes attempt and retry_of from its entry
 if [ "$ATTEMPT_GIVEN" = 0 ] && [ -z "$RETRY_OF" ] && [ -n "$TASK" ]; then
   _of="$(python3 "$ST" get "$STATE" "$TASK" retry_of 2>/dev/null || true)"
@@ -292,6 +309,7 @@ if [ -n "$KEEP_CONTEXT" ]; then
 fi
 
 W_AGENT="$(python3 "$ST" worker-info "$STATE" "$TO" agent 2>/dev/null || true)"; [ -n "$W_AGENT" ] || W_AGENT="$AGENT"
+W_AGENT="$(printf '%s' "$W_AGENT" | tr '[:upper:]' '[:lower:]')"  # agent names match without case
 case "$W_AGENT" in
   claude*)
     CTX_N="$(python3 "$ST" tasks-since-reset "$STATE" "$TO" ${EXCLUDE[@]+"${EXCLUDE[@]}"})"
@@ -421,6 +439,11 @@ else
 fi
 # only terminals of this pane (Orca does not enforce it); skipped when Orca does not report the path
 if [ "$DRY" = 0 ]; then
+  # never send the same brief twice; before the busy probe, since a worker busy on this very Task is the usual case
+  if [ -n "$TASK" ] && [ "$RESEND" = 0 ] && [ "$(python3 "$ST" get "$STATE" "$TASK" status 2>/dev/null || true)" = active ]; then
+    echo "dispatch.sh: $TASK is already active (brief sent); nothing sent. Use --resend to send the brief again." >&2
+    exit 3
+  fi
   T_PANE="$("$ORCA" terminal show --terminal "$TO" --json 2>/dev/null | python3 -c 'import json,sys
 try: d=json.load(sys.stdin).get("result") or {}
 except Exception: d={}
@@ -429,12 +452,37 @@ print((d.get("terminal") or d).get("worktreePath") or "")' 2>/dev/null || true)"
     echo "dispatch.sh: worker $AGENT_TITLE ($TO) is in another pane ($T_PANE), not $PANE; nothing created. Send work only to this pane's terminals." >&2
     exit 11
   fi
+  # a busy terminal gets no brief: Orca's tui-idle, for the agents whose state Orca reports
+  case "$W_AGENT" in
+    claude*|codex*|gemini*|antigravity*|agy*|omp*|pi|pi-*|grok*)
+      IDLE_OUT="$("$ORCA" terminal wait --terminal "$TO" --for tui-idle --timeout-ms "$IDLE_MS" --json 2>/dev/null)"
+      if [ $? = 0 ]; then
+        SEND_BUSY=""  # idle: nothing to override
+      else
+        IDLE_CODE="$(printf '%s' "$IDLE_OUT" | python3 -c 'import json,sys
+try: print((json.load(sys.stdin).get("error") or {}).get("code") or "unknown")
+except Exception: print("unknown")' 2>/dev/null)"
+        if [ "$IDLE_CODE" != timeout ]; then
+          SEND_BUSY=""
+          echo "dispatch.sh: WARNING could not check whether $AGENT_TITLE ($TO) is idle (Orca: $IDLE_CODE); sending anyway." >&2
+        elif [ -n "$SEND_BUSY" ]; then
+          echo "dispatch.sh: sending to the busy terminal $AGENT_TITLE ($TO): $SEND_BUSY" >&2
+        else
+          echo "dispatch.sh: worker $AGENT_TITLE ($TO) is busy: Orca did not report it idle (tui-idle) within $((IDLE_MS / 1000)) s; nothing created. Wait until it is idle and run this again, send the Task to another idle worker of tier $TIER (python3 $HERE/pane-roster.py --pane \"$PANE\" --self $SELF), or pass --send-busy \"<reason>\" when the brief may queue behind its current turn." >&2
+          exit 12
+        fi
+      fi ;;
+    *)
+      SEND_BUSY=""
+      echo "dispatch.sh: Orca does not report whether ${W_AGENT:-this agent} is idle, so $AGENT_TITLE ($TO) is not checked; make sure it is idle." >&2 ;;
+  esac
 fi
 
 ITEM_ARGS=(); for it in "${ITEMS[@]}"; do ITEM_ARGS+=(--item "$it"); done
 
 if [ "$DRY" = 1 ]; then
   echo "DRY RUN ($ORCA, state $STATE, pane $PANE, ${#ITEMS[@]} items):"
+  echo "  $ORCA terminal wait --terminal $TO --for tui-idle --timeout-ms $IDLE_MS --json   (a timeout refuses with exit 12; agent '${W_AGENT:-unknown}')"
   [ -n "$TASK" ] || echo "  $ORCA orchestration task-create --spec @$SPEC_FILE --task-title \"$TITLE\" ${DEPS:+--deps '$DEPS'} --json"
   echo "  (cd $PANE && python3 $HERE/init-checklist.py --task \${TASK:-<new>} ... ${#ITEMS[@]} items --spec-out $STATE_DIR/specs/<task>.json)"
   echo "  bash $HERE/install-worker-contract.sh --pane $PANE --skill $SKILL --family $FAMILY"
@@ -488,13 +536,6 @@ REPORT="$PANE/.orca/tasks/$TASK/report.json"
 SPEC_COPY="$STATE_DIR/specs/$TASK.json"
 mkdir -p "$STATE_DIR/specs" "$STATE_DIR/briefs"
 
-# ---- 1b. never send the same brief twice ----
-PREV_STATUS="$(python3 "$ST" get "$STATE" "$TASK" status 2>/dev/null || true)"
-if [ "$PREV_STATUS" = active ] && [ "$RESEND" = 0 ]; then
-  echo "dispatch.sh: $TASK is already active (brief sent); nothing sent. Use --resend to send the brief again." >&2
-  exit 3
-fi
-
 # ---- 2. checklist + specHash ----
 PREV_HASH="$(python3 "$ST" get "$STATE" "$TASK" spec_hash 2>/dev/null || true)"
 SPEC_HASH=""
@@ -526,10 +567,13 @@ if [ -z "$DISPATCH" ]; then
     upsert "{\"task_id\": $(jstr "$TASK"), \"status\": \"dispatch_failed\", \"spec_hash\": $(jstr "$SPEC_HASH")}"; exit 1; }
   DISPATCH="$(printf '%s' "$out" | python3 "$ST" extract-id dispatch)" || { echo "dispatch.sh: no dispatch id in: $out" >&2; exit 1; }
 fi
-upsert "$(python3 - "$TASK" "$DISPATCH" "$TO" "$AGENT" "$WAVE" "$ATTEMPT" "$SPEC_HASH" "$CHECKLIST" "$REPORT" "$SPEC_COPY" "$PANE" "$AGENT_TITLE" "$(now)" "$GATE_HASH" "$TIER" "$W_MODEL" "$W_EFFORT" "$TIER_OVERRIDE" "$ACCEPTED_QUOTE" "$KEEP_CONTEXT" "$ROLE_OVERRIDE" "$OWN" "$RETRY_OF" "$OVERLAP_OK" "${REQ_IDS[*]:-}" "$SCREEN_ANY" "$NO_REQUEST" "$DEPS" "$HERE" "$CREATED" "$NO_COMMIT" ${PROT_ONLY[@]+"${PROT_ONLY[@]}"} <<'PY'
-import json, sys
-t, d, to, ag, wave, att, h, cl, rep, spec, pane, base, now, gate, tier, model, effort, override, quote, keep, role_override, own, retry_of, overlap_ok, requests, screen, no_request, deps, here, created, no_commit = sys.argv[1:32]
-protected = [sys.argv[i + 1] for i in range(32, len(sys.argv) - 1) if sys.argv[i] == "--protected"]
+# a send without the busy override clears the reason an earlier send of this Task stored
+CLEAR_BUSY=0
+[ -n "$SEND_BUSY" ] || [ -z "$(python3 "$ST" get "$STATE" "$TASK" send_busy 2>/dev/null)" ] || CLEAR_BUSY=1
+upsert "$(CLEAR_BUSY="$CLEAR_BUSY" python3 - "$TASK" "$DISPATCH" "$TO" "$AGENT" "$WAVE" "$ATTEMPT" "$SPEC_HASH" "$CHECKLIST" "$REPORT" "$SPEC_COPY" "$PANE" "$AGENT_TITLE" "$(now)" "$GATE_HASH" "$TIER" "$W_MODEL" "$W_EFFORT" "$TIER_OVERRIDE" "$ACCEPTED_QUOTE" "$KEEP_CONTEXT" "$ROLE_OVERRIDE" "$OWN" "$RETRY_OF" "$OVERLAP_OK" "${REQ_IDS[*]:-}" "$SCREEN_ANY" "$NO_REQUEST" "$DEPS" "$HERE" "$CREATED" "$NO_COMMIT" "$SEND_BUSY" ${PROT_ONLY[@]+"${PROT_ONLY[@]}"} <<'PY'
+import json, os, sys
+t, d, to, ag, wave, att, h, cl, rep, spec, pane, base, now, gate, tier, model, effort, override, quote, keep, role_override, own, retry_of, overlap_ok, requests, screen, no_request, deps, here, created, no_commit, send_busy = sys.argv[1:33]
+protected = [sys.argv[i + 1] for i in range(33, len(sys.argv) - 1) if sys.argv[i] == "--protected"]
 sys.path.insert(0, here)
 import orch_state  # noqa: E402
 deps = orch_state.dep_ids(deps) if deps.strip() else []
@@ -542,9 +586,11 @@ for key, val in (("tier", tier), ("model", model), ("effort", effort), ("tier_ov
                  ("frontier_quote", quote), ("keep_context", keep), ("role_override", role_override),
                  ("ownership", own), ("protected", protected), ("retry_of", retry_of), ("overlap_override", overlap_ok),
                  ("request", requests.split()), ("screen", screen), ("no_request", no_request),
-                 ("no_commit", no_commit == "1")):
+                 ("no_commit", no_commit == "1"), ("send_busy", send_busy)):
     if val:
         entry[key] = val
+if os.environ.get("CLEAR_BUSY") == "1":
+    entry["send_busy"] = None  # this send found the worker idle, or could not tell
 if created == "1":
     entry["deps"] = deps  # the deps the Task was created with, also none; a resend never changes them
 print(json.dumps(entry))

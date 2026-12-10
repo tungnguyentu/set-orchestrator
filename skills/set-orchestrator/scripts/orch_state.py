@@ -21,6 +21,17 @@
                                                  Task: that is settle.sh; prints {"abandoned": N, "tasks": [...]}; exit 2 on
                                                  an empty reason or not exactly one selector. Never calls Orca and
                                                  never touches an entry in any other status
+  orch_state.py allow-edit STATE --path "<path or glob>" --user-said "<the user's words>"
+                                                 record that the user told the orchestrator to edit this file
+                                                 itself: allow_edits[] = {path, user_said, at}, the path relative
+                                                 to the pane in its normal form (plans/../src/a.py is src/a.py).
+                                                 orchestrator-guard-hook.sh then lets an edit of it through.
+                                                 Exit 2 on an empty path or empty words, a missing state file,
+                                                 the whole pane (".", the pane itself: use --path '*'), and a
+                                                 path outside the pane (never denied, so nothing to record)
+  orch_state.py bind-pending STATE               set bind_pending: the next guard hook or Stop check binds the
+                                                 Claude session of its input as session_id. on.sh, dispatch.sh
+                                                 and settle.sh run it; after /clear or a resume, run it yourself
   orch_state.py tasks-since-reset STATE HANDLE [--exclude TASK]
                                                  print how many dispatches the terminal started after its
                                                  context_resets time (all when none), failed sends not counted
@@ -111,7 +122,8 @@
                                                  the deps) runs another known model or effort; else a warning
                                                  on stdout and exit 0. Never for the evaluator
   orch_state.py report STATE                     print the final-report data: one row per Task, first-attempt
-                                                 passes per tier, overrides and accepted reasons, abandons,
+                                                 passes per tier, overrides and accepted reasons (a brief sent
+                                                 to a busy terminal included), the edits the user allowed, abandons,
                                                  open and partial requests, open questions, a line when no
                                                  verify-regression-* Task is settled, and a "reflect" line
                                                  when a Task was retried
@@ -131,7 +143,7 @@ The state file is ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/<self>.json (
 worktree, so workers do not write it). Updates take an exclusive lock and replace atomically,
 so parallel dispatch.sh calls in one wave do not lose entries.
 """
-import datetime, hashlib, json, os, posixpath, re, shutil, sys, time, fnmatch
+import datetime, hashlib, json, os, posixpath, re, shlex, shutil, sys, time, fnmatch
 
 try:
     import fcntl
@@ -365,6 +377,169 @@ def abandon(path, reason, task=None, terminal=None, every=False, user_said=None)
             hit.append(d.get("task_id"))
     locked_update(path, mutate)
     return hit
+
+
+# a here-document: its operator, its header line, its body and its end line
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
+# the line before a here-document that feeds it to a shell (bash <<EOF): its body is commands
+HEREDOC_TO_SHELL = re.compile(r"(?:^|[\s;&|(])(?:ba|z|da|k)?sh\b[^\n;&|]*$")
+SHELLS = ("sh", "bash", "zsh", "dash", "ksh")
+LINE_END = "\x00"  # stands for a newline among the words: a comment ends there
+UNQUOTED = {ord(c): None for c in "'\"\\"}  # what a word keeps of the text: quotes and escapes go
+
+
+def strip_heredocs(text):
+    """The command without the bodies of its here-documents, which are data (a spec written with cat).
+    A body fed to a shell stays, because the shell runs it."""
+    out, pos = [], 0
+    for m in HEREDOC.finditer(text):
+        head = text[pos:m.start()]
+        out.append(head)
+        out.append(m.group(0) if HEREDOC_TO_SHELL.search(head.rsplit("\n", 1)[-1]) else " ")
+        pos = m.end()
+    return "".join(out) + text[pos:]
+
+
+def is_check_wait(command, depth=0):
+    """True when a shell command runs `<orca> orchestration check ... --wait` as one simple command.
+
+    The words are split the way a shell splits them, so text that only mentions the wait (grep
+    "orchestration check --wait" SKILL.md, a --change "..." argument) is one word and does not count,
+    and neither does a --wait of the next command (check; echo --wait). Here-document bodies are data
+    unless a shell reads them. A backslash before a newline joins the two lines. A word that starts
+    with "#" opens a comment to the end of its line; a "#" inside a word (a URL fragment) does not.
+    The string of `bash -c`, `sh -c` and `zsh -c` is checked as a command of its own. A command that
+    cannot be split (an open quote) does not count: the hooks that use this fail open. Known gap: a
+    quoted word that starts with "#" ("#12 fix") also opens a comment, so a wait later on that line
+    is missed. A text without both words, once quotes and backslashes are out, is not parsed at all:
+    the parse is slow on a large command (20 s to 80 s for a word of 1.2 MB)."""
+    text = str(command or "").replace("\\\n", "")
+    plain = text.translate(UNQUOTED)
+    if "orchestration" not in plain or "--wait" not in plain:
+        return False
+    text = strip_heredocs(text)
+    try:
+        lex = shlex.shlex(text.replace("\n", f" ; {LINE_END} ; "), posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        lex.commenters = ""
+        words = list(lex)
+    except ValueError:
+        return False
+    simple, comment = [], False
+    for word in words + [";"]:
+        if word == LINE_END:
+            comment = False
+        elif comment:
+            continue
+        elif word.startswith("#"):
+            comment = True
+        elif word and set(word) <= set(";&|()"):  # a command separator; a redirection (2>&1) holds < or >
+            if runs_check_wait(simple, depth):
+                return True
+            simple = []
+        else:
+            simple.append(word)
+    return False
+
+
+def runs_check_wait(words, depth):
+    """True when one simple command's words run the wait, directly or through `<shell> -c "<command>"`."""
+    for i in range(len(words) - 1):
+        if words[i] == "orchestration" and words[i + 1] == "check" and "--wait" in words[i + 2:]:
+            return True
+    if depth >= 3:
+        return False
+    for i, word in enumerate(words):
+        if posixpath.basename(word) in SHELLS:
+            rest = words[i + 1:]
+            for k, opt in enumerate(rest[:-1]):
+                if opt.startswith("-") and not opt.startswith("--") and "c" in opt[1:]:  # -c, -lc, -ec
+                    if is_check_wait(rest[k + 1], depth + 1):
+                        return True
+                    break
+    return False
+
+
+def session_bound(path, state, session_id):
+    """True when the hook input's Claude session (session_id) is the one this state file belongs to.
+
+    on.sh, dispatch.sh and settle.sh set bind_pending; they run only in the live orchestrator. The first
+    hook call after that stores its session_id as the state's session_id and clears the flag (under the
+    state lock). A state with neither (written by 1.0.50 or older, or left by an earlier Run of the same
+    terminal) belongs to no session, and an input without a session_id cannot be matched: both False.
+    A subagent's tool call carries its parent's session_id."""
+    sid = session_id if isinstance(session_id, str) else ""
+    if not sid:
+        return False
+    if not state.get("bind_pending"):
+        return state.get("session_id") == sid
+    bound = []
+
+    def mutate(st):
+        if st.get("bind_pending"):
+            st["session_id"] = sid
+            st.pop("bind_pending", None)
+        bound.append(st.get("session_id") == sid)
+    locked_update(path, mutate)
+    return bool(bound and bound[0])
+
+
+def bind_pending(path):
+    """Ask the hooks to bind the next Claude session that calls them (see session_bound)."""
+    set_top(path, "bind_pending", True)
+
+
+def allowed_edits(state):
+    """The allow_edits[] rows that are records; a value of another type counts as none."""
+    rows = state.get("allow_edits")
+    return [e for e in rows if isinstance(e, dict)] if isinstance(rows, list) else []
+
+
+def allow_edit(path, target, user_said):
+    """Record that the user told the orchestrator to edit `target` (a path or glob) itself.
+
+    The target is stored relative to the pane in its normal form, so the guard hook compares one
+    spelling. Returns the stored path. orchestrator-guard-hook.sh reads allow_edits[] and lets a
+    matching edit through."""
+    words, target = str(user_said or "").strip(), str(target or "").strip()
+    if not target:
+        raise ValueError("--path \"<path or glob>\" is required: the file the user told you to edit yourself")
+    if not words:
+        raise ValueError("--user-said \"<the user's words>\" is required: only the user lets the orchestrator edit "
+                         "a file of the pane. Without their words, dispatch a Task for the change (dispatch.sh)")
+    try:
+        state = load(path)
+    except (OSError, ValueError):
+        raise ValueError(f"cannot read the state file {path}: run '/set-orchestrator on' first, or pass the state "
+                         "path that on.sh printed") from None
+    pane = str(state.get("pane_path") or "") if isinstance(state, dict) else ""
+    whole = ("--path names the whole pane, which is no file: give a file or folder inside it, or --path '*' when "
+             "the user gave you every file of the pane")
+    outside = (f"{target} is outside the pane: the guard hook never denies it, so there is nothing to record. "
+               "Edit it without allow-edit")
+    rel = target
+    if os.path.isabs(target):
+        if not pane:
+            raise ValueError("the state file names no pane_path: give --path relative to the pane")
+        root = os.path.realpath(pane)
+        real = os.path.realpath(target)
+        if real == root:
+            raise ValueError(whole)
+        if not real.startswith(root.rstrip(os.sep) + os.sep):
+            raise ValueError(outside)
+        rel = os.path.relpath(real, root)
+    norm = posixpath.normpath(rel.replace(os.sep, "/"))
+    if norm == ".":
+        raise ValueError(whole)
+    if norm == ".." or norm.startswith("../"):
+        raise ValueError(outside)
+    target = norm + ("/" if target.endswith("/") else "")
+    rec = {"path": target, "user_said": words, "at": now_ts()}
+
+    def mutate(st):
+        st["allow_edits"] = [e for e in allowed_edits(st) if e.get("path") != target] + [rec]
+    locked_update(path, mutate)
+    return target
 
 
 def tasks_since_reset(state, handle, exclude=None):
@@ -1214,7 +1389,7 @@ TIER_ORDER = ("light", "standard", "heavy", "frontier")
 # (entry key, label) of every override and accepted reason a dispatch or a settle can store
 OVERRIDE_KEYS = (("tier_override", "tier override"), ("role_override", "role override"),
                  ("overlap_override", "overlap override"), ("keep_context", "kept context"),
-                 ("frontier_quote", "frontier accepted"))
+                 ("frontier_quote", "frontier accepted"), ("send_busy", "sent to a busy terminal"))
 VERIFY_KEYS = (("scope_accepted", "scope accepted"), ("partial_accepted", "partial accepted"),
                ("follow_up", "follow-up Task"))
 
@@ -1246,6 +1421,9 @@ def report_lines(state):
                     overrides.append(f"- {cell(d.get('task_id'))} {label}: {one_line(src[key], 300)}")
     out.append(f"Overrides and accepted reasons ({len(overrides)}):")
     out += overrides
+    allowed = allowed_edits(state)
+    out.append(f"Edits the user allowed ({len(allowed)}):")
+    out += [f"- {one_line(e.get('path'), 200)} (the user said: \"{one_line(e.get('user_said'), 200)}\")" for e in allowed]
     gone = [d for d in rows if d.get("status") == "abandoned"]
     out.append(f"Abandoned ({len(gone)}):")
     out += [f"- {cell(d.get('task_id'))} {cell(task_title(d))}: {one_line(d.get('abandon_reason'), 300) or '-'} "
@@ -1643,6 +1821,22 @@ def main(argv):
             print(f"abandon: {e}", file=sys.stderr)
             return 2
         print(json.dumps({"abandoned": len(hit), "tasks": hit}))
+        return 0
+    if cmd == "bind-pending":
+        bind_pending(argv[2])
+        return 0
+    if cmd == "allow-edit":
+        opts = {"--path": None, "--user-said": None}
+        for k in opts:
+            if k in argv[3:]:
+                i = argv.index(k, 3)
+                opts[k] = argv[i + 1] if i + 1 < len(argv) else ""
+        try:
+            stored = allow_edit(argv[2], opts["--path"], opts["--user-said"])
+        except ValueError as e:
+            print(f"allow-edit: {e}", file=sys.stderr)
+            return 2
+        print(json.dumps({"allowed": stored}, ensure_ascii=False))
         return 0
     if cmd == "tasks-since-reset":
         ex = argv[argv.index("--exclude") + 1] if "--exclude" in argv[4:] else None
