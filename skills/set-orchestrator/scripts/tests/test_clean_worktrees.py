@@ -128,6 +128,23 @@ class TestCleanWorktrees(unittest.TestCase):
         self.assertIn("symbolic link into it", kept["shared"])
         self.assertTrue(os.path.isdir(shared))
 
+    def test_a_branch_merged_only_into_the_remote_default_branch_counts(self):
+        origin = os.path.join(self.tmp, "origin.git")
+        sh(self.tmp, "git", "clone", "-q", "--bare", self.repo, origin)
+        sh(self.repo, "git", "remote", "add", "origin", origin)
+        path = self.worktree("pushed", merged=False)
+        sh(self.repo, "git", "push", "-q", "origin", "task/pushed:main")  # merged on the remote, local main is behind
+        sh(self.repo, "git", "fetch", "-q", "origin")
+        sh(self.repo, "git", "remote", "set-head", "origin", "main")
+        self.assertIn("no commit yet", self.result()[1]["pushed"])  # the tip of a base, and no state to decide
+        removed, kept = self.result("--state", self.state())
+        self.assertEqual(removed, ["pushed"], kept)
+        self.assertFalse(os.path.exists(path))
+        self.assertIn("task/pushed", self.branches())  # git keeps a branch that local main does not hold
+
+    def test_an_explicit_base_must_exist(self):
+        self.assertEqual(self.clean("--base", "nope").returncode, 2)
+
     def test_dry_run_removes_nothing(self):
         path = self.worktree("done")
         removed, _ = self.result("--dry-run")

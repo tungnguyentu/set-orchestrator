@@ -2,17 +2,18 @@
 """Remove the git worktrees of Task branches that are merged, so finished work leaves no litter.
 
 Usage:
-  clean-worktrees.py --pane <repo or worktree dir> [--base <branch>] [--state <state file>]
+  clean-worktrees.py --pane <repo or worktree dir> [--base <branch>]... [--state <state file>]
                      [--dry-run] [--brief]
 
 A worktree is removed (git worktree remove, then git branch -d) only when ALL of these hold:
   - it is not the main checkout and not the pane itself
-  - it is on a branch, and that branch is an ancestor of the base branch (merged). The base is
-    --base, else the branch of the main checkout. A squash merge is not an ancestor: such a
-    worktree is kept and listed, remove it by hand after you checked the merge
-  - the branch has at least one commit of its own history behind the base tip, or equals an older
-    base commit. A branch that points at the base tip itself may be a Task that has not committed
-    yet, so it is kept while an open Task names it (see the next point) and removed otherwise
+  - it is on a branch, and that branch is an ancestor of a base branch (merged). The bases are
+    every --base, else: the branch of the main checkout, the default branch (main or master), and
+    the remote default branch (origin/HEAD, as last fetched: a local main can be behind the branch
+    that the Tasks were merged and pushed to). A squash merge is not an ancestor: such a worktree
+    is kept and listed, remove it by hand after you checked the merge
+  - a branch that points at a base tip itself may be a Task that has no commit yet: without
+    --state it is kept, with --state it is kept while an open Task names it (see below)
   - it has no modified and no untracked file (ignored files such as installed packages do not count)
   - no open Task uses it: with --state, no dispatches[] entry in status dispatched or active names
     its path or its branch in its spec, checklist, ownership or title
@@ -20,7 +21,7 @@ A worktree is removed (git worktree remove, then git branch -d) only when ALL of
     worktrees: removing the target would break the other one)
 Nothing is forced: no --force, no branch -D. A removal that git refuses is reported and kept.
 
-Output: JSON {"base", "removed": [{path, branch}], "kept": [{path, branch, reason}]}.
+Output: JSON {"bases", "removed": [{path, branch, merged_into}], "kept": [{path, branch, reason}]}.
 --brief prints one line and only when a merged worktree can be removed (for the hooks), with
 --dry-run implied. Exit 0, or 2 for bad input.
 """
@@ -98,7 +99,7 @@ def links_into(target, others):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pane", required=True)
-    ap.add_argument("--base")
+    ap.add_argument("--base", action="append", default=[])
     ap.add_argument("--state")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--brief", action="store_true")
@@ -112,16 +113,25 @@ def main():
         print(f"clean-worktrees: {a.pane} is not a git checkout", file=sys.stderr)
         return 2
     main_wt = rows[0]
-    base = a.base or main_wt.get("branch")
-    if not base or git(a.pane, "rev-parse", "--verify", "--quiet", base + "^{commit}")[0] != 0:
+    wanted = a.base or [main_wt.get("branch"), "main", "master",
+                        git(a.pane, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")[1]]
+    bases = []
+    for b in wanted:
+        if b and b not in bases and git(a.pane, "rev-parse", "--verify", "--quiet", b + "^{commit}")[0] == 0:
+            bases.append(b)
+    if not bases or (a.base and len(bases) != len(a.base)):
         if a.brief:
             return 0
-        print("clean-worktrees: no base branch (the main checkout is detached): pass --base <branch>", file=sys.stderr)
+        print("clean-worktrees: no usable base branch: pass --base <branch> that exists", file=sys.stderr)
         return 2
-    base_tip = git(a.pane, "rev-parse", base)[1]
+    tips = {git(a.pane, "rev-parse", b)[1] for b in bases}
+
+    def merged_into(branch):
+        return next((b for b in bases if git(a.pane, "merge-base", "--is-ancestor", branch, b)[0] == 0), "")
+
     pane_real = os.path.realpath(a.pane)
     busy = open_task_text(a.state) if a.state else ""
-    out = {"base": base, "removed": [], "kept": []}
+    out = {"bases": bases, "removed": [], "kept": []}
 
     def keep(w, reason):
         out["kept"].append({"path": w["path"], "branch": w.get("branch"), "reason": reason})
@@ -135,16 +145,16 @@ def main():
             keep(w, "locked or bare")
         elif not branch:
             keep(w, "detached HEAD: no branch to check")
-        elif branch == base:
-            keep(w, "it is on the base branch")
+        elif branch in bases:
+            keep(w, "it is on a base branch")
         elif not os.path.isdir(path):
             keep(w, "directory is gone: run git worktree prune")
-        elif git(a.pane, "merge-base", "--is-ancestor", branch, base)[0] != 0:
-            keep(w, f"not merged into {base} (a squash merge does not count: check it, then remove by hand)")
+        elif not merged_into(branch):
+            keep(w, f"not merged into {' or '.join(bases)} (a squash merge does not count: check it, then remove by hand)")
         elif busy and (path in busy or real in busy or branch in busy):
             keep(w, "an open Task names it")
-        elif w.get("head") == base_tip and not a.state:
-            keep(w, f"points at the tip of {base}: it may be a Task that has no commit yet (pass --state to decide)")
+        elif w.get("head") in tips and not a.state:
+            keep(w, "points at the tip of a base branch: it may be a Task that has no commit yet (pass --state to decide)")
         elif git(path, "status", "--porcelain")[1]:
             keep(w, "has modified or untracked files")
         else:
@@ -152,14 +162,15 @@ def main():
             if link:
                 keep(w, f"{link} is a symbolic link into it")
             elif dry:
-                out["removed"].append({"path": path, "branch": branch, "dry_run": True})
+                out["removed"].append({"path": path, "branch": branch, "merged_into": merged_into(branch), "dry_run": True})
             else:
                 rc, _, err = git(a.pane, "worktree", "remove", path)
                 if rc != 0:
                     keep(w, "git worktree remove refused: " + err[:200])
                     continue
+                into = merged_into(branch)
                 rc, _, err = git(a.pane, "branch", "-d", branch)
-                item = {"path": path, "branch": branch}
+                item = {"path": path, "branch": branch, "merged_into": into}
                 if rc != 0:
                     item["branch_kept"] = err[:200]
                 out["removed"].append(item)
@@ -169,7 +180,7 @@ def main():
         if n:
             names = ", ".join(os.path.basename(r["path"]) for r in out["removed"][:5])
             cmd = f"python3 '{os.path.abspath(__file__)}' --pane '{a.pane}'" + (f" --state '{a.state}'" if a.state else "")
-            print(f"Merged worktrees: {n} worktree(s) are merged into {base} and unused ({names}"
+            print(f"Merged worktrees: {n} worktree(s) are merged into {' or '.join(bases)} and unused ({names}"
                   f"{', ...' if n > 5 else ''}). The user decided that a merged worktree is removed: run {cmd}")
         return 0
     print(json.dumps(out, ensure_ascii=False, indent=1))
