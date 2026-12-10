@@ -184,6 +184,10 @@ When the user runs the application, sees an error and pastes it back, the user i
 - A passed verification proves the behavior, not the quality of the code. Keep the checklist gate, the scope check and the review Task for risky work.
 - Trust before scale. Do not ask the user to open more workers while settled Tasks still come back with rework. More workers multiply unverified output and token cost. Add them when the last Tasks passed their gate and their verification on the first attempt.
 
+## Merged worktrees
+
+The user decided that a finished worktree does not stay. After you merge a Task branch into the base branch, run `python3 $SKILL/scripts/clean-worktrees.py --pane <pane> --state <state file>`. It removes each merged worktree and its branch. It keeps a worktree that has modified or untracked files, is not merged, is named by an open Task, or is the target of a symbolic link from another worktree. It forces nothing, and it prints the reason for each worktree it keeps. A squash merge does not count as merged: check it, then remove that worktree by hand. The prompt hook names the merged worktrees until they are gone. Run it also before `off`.
+
 ## Old features still work
 
 A new feature that passes its own check can still break a feature that worked before. Three checks cover that, and each one is part of the normal flow.

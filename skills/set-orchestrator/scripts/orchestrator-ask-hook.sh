@@ -22,6 +22,8 @@
 #   command that closes one. So the session cannot report a request as done while the ledger still
 #   holds it open, cannot lose the id of the request it just took, and cannot forget a question the
 #   user never answered.
+#   It also prints one line that names the worktrees whose branch is merged and unused
+#   (clean-worktrees.py --brief), until they are removed.
 #   It also appends the prompt (not one that starts with "/" or "<") to
 #   <state dir>/user-said/<state file name>l, one JSON line {at, text}; the last 200 are kept. The
 #   resume hook prints the last ones back after a compaction, word for word.
@@ -179,6 +181,15 @@ if event == "UserPromptSubmit":
         line = ""
     if line:
         print(line)
+    try:  # worktrees whose branch is merged are litter: name them until they are removed
+        pane = str(st.get("pane_path") or "")
+        if pane:
+            merged = subprocess.run([sys.executable, os.path.join(here, "clean-worktrees.py"), "--pane", pane,
+                                     "--state", state, "--brief"], capture_output=True, timeout=8).stdout.decode("utf-8", "replace").strip()
+            if merged:
+                print(merged)
+    except Exception:
+        pass
     hits = lookup(prompt, 3)
     if hits:
         print("Work log lookup for this prompt (automatic, from the pane's Tasks and commits; some lines can be "
