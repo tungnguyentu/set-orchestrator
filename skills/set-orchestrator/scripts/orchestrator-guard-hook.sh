@@ -19,14 +19,18 @@
 #    folder between the file and $HOME holds .git), so dotfiles and notes stay writable.
 #    The rule holds in the orchestrator's subagents too: Claude Code runs this hook for their tool
 #    calls with the parent's session_id, and a subagent that edits product code breaks the same rule.
-#    Not caught: a write made through Bash (sed -i, a redirect, cp, git apply, a script). The hook sees
-#    only the file tools.
+#    A Bash command that writes such a file is denied the same way (orch_state.bash_write_targets): a
+#    redirection to a file, tee, sed -i, perl -i, the destination of cp, mv, install and ln, git apply
+#    and patch, also inside `bash -c`. Not caught: a path that holds a variable or a glob, a write made
+#    by a script or an interpreter (python3 -c), rm, and a command of more than 50,000 characters.
 # 2. No foreground wait. A Bash command that runs "<orca> orchestration check ... --wait" without
 #    run_in_background is denied: in the foreground it holds the session for up to 9 minutes and dies
 #    at the 10-minute tool limit, while a background run wakes the session when it returns. A check
 #    without --wait, terminal wait, dispatch.sh, fresh-worker.sh and settle.sh are not matched, nor is
 #    text that only mentions the wait inside one word (grep "orchestration check --wait" file), in a
 #    here-document body (a spec written with cat <<EOF) or in a comment (orch_state.is_check_wait).
+#    A command of more than 50,000 characters is not split (the split can outlast the hook's timeout):
+#    when its text names both "orchestration" and "--wait" and it is no background command, it is denied.
 #
 # Session: both rules hold only in the Claude session the state is bound to (orch_state.session_bound).
 # on.sh, dispatch.sh and settle.sh set bind_pending; the next call of this hook (or of the Stop check of
@@ -93,36 +97,65 @@ def q(text):
     return "'" + text.replace("'", "'\\''") + "'"
 
 
+LARGE = 50000  # characters; the split of a larger command can outlast this hook's timeout
+pane = st.get("pane_path")
+root = os.path.realpath(pane) if isinstance(pane, str) and pane else ""
+config = os.path.realpath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"))
+cwd = str(d.get("cwd") or os.getcwd())
+
+
+def product_rel(target):
+    """The path of target relative to the pane when an edit of it is an edit of product code, else None."""
+    if not root or root in (os.sep, config):
+        return None  # a pane at the root or at the config dir holds no product code of its own
+    real = os.path.realpath(os.path.join(cwd, os.path.expanduser(target)))
+    if not under(real, root) or (under(config, root) and under(real, config)):
+        return None  # a config dir that the pane holds is not product code; a pane inside the config dir is
+    if root == os.path.realpath(os.path.expanduser("~")) and not in_work_tree_below(real, root):
+        return None  # a pane at home: only a repository below it holds product code
+    rel = os.path.relpath(real, root).replace(os.sep, "/")
+    if rel.split("/")[0] in ALLOWED_DIRS:
+        return None
+    for e in orch_state.allowed_edits(st):
+        p = str(e.get("path") or "").strip().rstrip("/")
+        if p and (rel == p or rel.startswith(p + "/") or fnmatch.fnmatchcase(rel, p)):
+            return None
+    return rel
+
+
+def no_edit(rel, how):
+    deny(f"This session is the orchestrator of pane {root} and does not edit product code: {how}. "
+         f"Dispatch a Task for the change with bash {here}/dispatch.sh (SKILL.md, step 3). Specs, plans and notes go "
+         "under plans/ or outside the pane. When the user told you to edit this file yourself, record their words first, "
+         f"then retry: python3 {here}/orch_state.py allow-edit {q(state)} --path {q(rel)} --user-said \"<the user's words>\"")
+
+
 if tool == "Bash":
+    command = ti.get("command") if isinstance(ti.get("command"), str) else ""
     bg = ti.get("run_in_background")
-    if orch_state.is_check_wait(ti.get("command")) and not (bg is True or str(bg).lower() == "true"):
+    background = bg is True or str(bg).lower() == "true"
+    if len(command) > LARGE:
+        plain = command.translate(orch_state.UNQUOTED)
+        if "orchestration" in plain and "--wait" in plain and not background:
+            deny(f"This command is too large to check ({len(command)} characters) and names 'orchestration check "
+                 "--wait'. This session is the orchestrator: run the wait as a command of its own with "
+                 "run_in_background: true, and write a long text to a file with the Write tool.")
+        sys.exit(0)
+    if orch_state.is_check_wait(command) and not background:
         deny("This session is the orchestrator: run 'orchestration check --wait' only as a background command. In the "
              "foreground it holds the session for up to 9 minutes and dies at the 10-minute tool limit. Rerun the same "
              "command with run_in_background: true. The harness wakes this session when the wait returns.")
+    for written in orch_state.bash_write_targets(command, cwd):
+        rel = product_rel(written)
+        if rel is not None:
+            no_edit(rel, f"this command writes {rel if rel != '.' else 'files of the pane (a patch)'}, which is inside the pane")
     sys.exit(0)
-target, pane = ti.get("file_path") or ti.get("notebook_path"), st.get("pane_path")
-if not isinstance(target, str) or not target.strip() or not isinstance(pane, str) or not pane:
+target = ti.get("file_path") or ti.get("notebook_path")
+if not isinstance(target, str) or not target.strip():
     sys.exit(0)
-real = os.path.realpath(os.path.join(str(d.get("cwd") or os.getcwd()), os.path.expanduser(target)))
-root = os.path.realpath(pane)
-config = os.path.realpath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"))
-if root in (os.sep, config):
-    sys.exit(0)  # a pane at the root or at the config dir holds no product code of its own
-if not under(real, root) or (config != root and under(config, root) and under(real, config)):
-    sys.exit(0)  # a config dir that the pane holds is not product code; a pane inside the config dir is
-if root == os.path.realpath(os.path.expanduser("~")) and not in_work_tree_below(real, root):
-    sys.exit(0)  # a pane at home: only a repository below it holds product code
-rel = os.path.relpath(real, root).replace(os.sep, "/")
-if rel.split("/")[0] in ALLOWED_DIRS:
-    sys.exit(0)
-for e in orch_state.allowed_edits(st):
-    p = str(e.get("path") or "").strip().rstrip("/")
-    if p and (rel == p or rel.startswith(p + "/") or fnmatch.fnmatchcase(rel, p)):
-        sys.exit(0)
-deny(f"This session is the orchestrator of pane {root} and does not edit product code: {rel} is inside the pane. "
-     f"Dispatch a Task for the change with bash {here}/dispatch.sh (SKILL.md, step 3). Specs, plans and notes go "
-     "under plans/ or outside the pane. When the user told you to edit this file yourself, record their words first, "
-     f"then retry: python3 {here}/orch_state.py allow-edit {q(state)} --path {q(rel)} --user-said \"<the user's words>\"")
+rel = product_rel(target)
+if rel is not None:
+    no_edit(rel, f"{rel} is inside the pane")
 PY
 python3 -c "$SRC" "$STATE" "$HERE" 2>/dev/null
 exit 0

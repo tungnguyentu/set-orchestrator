@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# OPTIONAL, Claude Code orchestrator session only. SessionStart hook (matchers: compact, resume).
+# OPTIONAL, Claude Code orchestrator session only. SessionStart hook (matchers: compact, resume, clear).
+# After /clear (source "clear" in the hook input) it prints only when the state holds bind_pending, which
+# orchestrator-ask-hook.sh sets at the SessionEnd of the bound session: a /clear in another session of
+# this terminal gets no reminder.
 #
 # After /compact or a resumed session the model forgets it is the orchestrator. This hook prints a
 # short reminder to stdout, which Claude Code adds to the session context, but only while the Run
@@ -22,6 +25,12 @@ ME="${ORCA_TERMINAL_HANDLE:-${ORCA_AGENT_SESSION_ID:+orca_session_id:$ORCA_AGENT
 [ -n "$ME" ] || exit 0
 STATE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/${ME//:/_}.json"
 [ -r "$STATE" ] || exit 0
+SOURCE="$(python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("source") or "")
+except Exception: pass' 2>/dev/null)"
+if [ "$SOURCE" = clear ] && [ "$(python3 "$HERE/orch_state.py" field "$STATE" bind_pending 2>/dev/null)" != True ]; then
+  exit 0  # a /clear of a session this state was not bound to
+fi
 python3 - "$STATE" "$HERE" 2>/dev/null <<'PY' || true
 import json, re, sys
 

@@ -57,6 +57,9 @@
 #   hash is in <state dir>/ask-hook/<state file name>.wait until a Stop (any Stop) sees a live wait or
 #   no open Dispatch. Both checks live in this one script, because Claude Code runs the hooks
 #   of one event in parallel: two scripts could both block the same stop. The question comes first.
+#   SessionEnd (no matcher): when the reason is "clear" and the session that ends is the one the state
+#   is bound to, it sets bind_pending, so the session /clear starts in this terminal is bound by the
+#   next hook call. Any other end, and a clear of another session, changes nothing.
 #   Python reads the hook input from stdin, so its size has no limit of the environment.
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ME="${ORCA_TERMINAL_HANDLE:-${ORCA_AGENT_SESSION_ID:+orca_session_id:$ORCA_AGENT_SESSION_ID}}"
@@ -299,6 +302,19 @@ if event == "UserPromptSubmit":
     if hits:
         print("Work log lookup for this prompt (automatic, from the pane's Tasks and commits; some lines can be "
               "unrelated). Read it before you say that something exists, write a spec, or ask the user:\n" + hits)
+elif event == "SessionEnd":
+    # /clear ends the bound session and starts one with a new id in the same terminal: carry the binding over
+    try:
+        if d.get("reason") == "clear":
+            sys.path.insert(0, here)
+            import orch_state
+            with open(state, encoding="utf-8") as f:
+                st = json.load(f) or {}
+            sid = d.get("session_id")
+            if st.get("run_id") and isinstance(sid, str) and sid and st.get("session_id") == sid:
+                orch_state.bind_pending(state)
+    except Exception:
+        pass
 elif event == "Stop":
     msg = re.sub(r"```.*?```|`[^`\n]*`", " ", str(d.get("last_assistant_message") or ""), flags=re.S)
     def asks(par):  # a sentence of 3 or more words that ends in a question mark

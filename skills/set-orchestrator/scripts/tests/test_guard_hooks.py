@@ -762,5 +762,115 @@ class TestOnNamesTheGuardHook(OnBase):
         self.assertEqual(st.get("session_id"), "sess_before_clear")  # the next hook call rebinds it
 
 
+RESUME = os.path.join(SCRIPTS, "orchestrator-resume-hook.sh")
+
+
+class TestBashWritesToProductCode(GuardBase):
+    """A write made through Bash is the same edit as one made with the file tools."""
+
+    def in_pane(self, command, **kw):
+        return self.bash(command, cwd=self.pane, **kw)
+
+    def test_a_bash_command_that_writes_no_product_code_is_allowed(self):
+        out = os.path.join(self.tmp, "out.txt")
+        for command in (
+            "git status", "git diff src/app.py", "ls -la src 2>/dev/null", "cat src/app.py | head -3",
+            "grep -n a src/app.py 2>&1", "python3 -m pytest -q > /dev/null 2>&1",
+            f"git diff > {shlex.quote(out)}", f"cp src/app.py {shlex.quote(out)}",
+            "git log --oneline > plans/log.txt", "echo note >> plans/notes.md", "tee plans/a.md < /dev/null",
+            "cat > plans/spec.md <<'EOF'\nTarget: src/app.py\nrun: echo x > src/app.py\nEOF",
+            "cp src/app.py plans/app.copy", "sed -n '1,3p' src/app.py", "sed 's/a/b/' src/app.py",
+            "mkdir -p .orca/tasks && echo '{}' > .orca/tasks/x.json",
+            'echo x > "$OUT_DIR/app.py"', "echo 'a > b' && echo \"src/app.py > x\"",
+            "git merge --no-ff feature", "git commit -m 'fix: a > b in src/app.py'",
+            "wc -l < src/app.py", "diff <(git show HEAD:src/app.py) src/app.py",
+        ):
+            self.assertEqual(self.in_pane(command), "", command)
+
+    def test_a_bash_write_outside_the_pane_is_allowed(self):
+        self.assertEqual(self.bash("echo x > notes.txt && sed -i '' 's/a/b/' notes.txt"), "")  # cwd is not the pane
+
+    def test_a_bash_write_to_product_code_is_denied(self):
+        app = shlex.quote(self.src())
+        for command in (
+            "echo 'a = 2' > src/app.py", "echo 'b = 1' >> src/app.py", f"echo x > {app}", "echo x >src/app.py",
+            "git show HEAD:src/app.py >| src/app.py", "make build &> src/app.py",
+            "sed -i '' 's/1/2/' src/app.py", "sed -i.bak -e 's/1/2/' src/app.py", "sed --in-place 's/1/2/' src/app.py",
+            "perl -pi -e 's/1/2/' src/app.py", "echo x | tee src/app.py", "echo x | tee -a docs/new.md",
+            "cp /etc/hosts src/app.py", "mv plans/new.py src/new.py", "cat > src/new.py <<'EOF'\na = 3\nEOF",
+            "cat <<'EOF' > src/new.py\na = 3\nEOF", "cd src && echo x > app.py", "ls; echo x > src/app.py; ls",
+            "git apply plans/fix.patch", "patch -p1 < plans/fix.patch", 'bash -c "echo x > src/app.py"',
+        ):
+            reason = self.denied(self.in_pane(command))
+            self.assertIn("allow-edit", reason, command)
+            self.assertIn("dispatch.sh", reason, command)
+
+    def test_the_reason_names_the_file_the_command_writes(self):
+        self.assertIn("src/app.py", self.denied(self.in_pane("echo x > src/app.py")))
+
+    def test_an_allowed_edit_also_lets_the_bash_write_through(self):
+        self.assertEqual(self.orch("allow-edit", self.state, "--path", "src/app.py", "--user-said", "sửa luôn đi").returncode, 0)
+        self.assertEqual(self.in_pane("sed -i '' 's/1/2/' src/app.py"), "")
+        self.denied(self.in_pane("echo x > docs/readme.md"))
+
+    def test_a_bash_write_in_another_session_is_allowed(self):
+        self.assertEqual(self.in_pane("echo x > src/app.py", session="sess_other"), "")
+        self.assertEqual(self.in_pane("echo x > src/app.py", handle="term_w1"), "")
+
+
+class TestLargeBashCommand(GuardBase):
+    def test_a_large_command_that_names_the_wait_is_denied_at_once(self):
+        started = time.time()
+        reason = self.denied(self.bash("echo " + "A" * 1_200_000 + "\n" + WAIT))
+        self.assertLess(time.time() - started, 8)
+        self.assertIn("run_in_background", reason)
+        reason = self.denied(self.bash("echo '" + "a b " * 300_000 + "'\n" + WAIT))
+        self.assertIn("too large", reason)
+
+    def test_a_large_command_in_the_background_or_without_the_wait_is_allowed(self):
+        self.assertEqual(self.bash("echo " + "A" * 1_200_000 + "\n" + WAIT, background=True), "")
+        self.assertEqual(self.bash("echo " + "A" * 1_200_000), "")
+
+
+class TestClearKeepsTheBinding(HookBase):
+    """/clear starts a new Claude session id: SessionEnd (reason clear, the old id), then SessionStart (source clear)."""
+
+    def end(self, reason="clear", session=SID):
+        return self.run_hook(ASK, {"hook_event_name": "SessionEnd", "reason": reason, "session_id": session})
+
+    def start(self, source):
+        return self.run_hook(RESUME, {"hook_event_name": "SessionStart", "source": source, "session_id": "sess_new"})
+
+    def edit(self, session):
+        return self.run_hook(GUARD, {"hook_event_name": "PreToolUse", "tool_name": "Edit", "cwd": self.pane,
+                                     "session_id": session, "tool_input": {"file_path": self.src()}})
+
+    def test_a_clear_of_the_bound_session_binds_the_session_that_follows(self):
+        self.assertEqual(self.end(), "")
+        self.assertTrue(rj(self.state).get("bind_pending"))
+        self.assertIn("ORCHESTRATOR ROLE ACTIVE", self.start("clear"))
+        self.assertNotEqual(self.edit("sess_new"), "")
+        self.assertEqual(rj(self.state).get("session_id"), "sess_new")
+        self.assertEqual(self.edit(SID), "")  # the cleared session id is gone
+
+    def test_a_clear_of_another_session_changes_nothing(self):
+        before = rj(self.state)
+        self.assertEqual(self.end(session="sess_other"), "")
+        self.assertEqual(rj(self.state), before)
+        self.assertEqual(self.start("clear"), "")  # no reminder for a session the state was never bound to
+        self.assertEqual(self.edit("sess_new"), "")
+
+    def test_an_end_that_is_no_clear_changes_nothing(self):
+        before = rj(self.state)
+        for reason in ("prompt_input_exit", "logout", "other", ""):
+            self.assertEqual(self.end(reason=reason), "")
+        self.assertEqual(rj(self.state), before)
+
+    def test_compact_and_resume_still_print_the_reminder(self):
+        for source in ("compact", "resume"):
+            self.assertIn("ORCHESTRATOR ROLE ACTIVE", self.start(source))
+        self.assertIn("ORCHESTRATOR ROLE ACTIVE", self.run_hook(RESUME, ""))  # no input at all, as before
+
+
 if __name__ == "__main__":
     unittest.main()

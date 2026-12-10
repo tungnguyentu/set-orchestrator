@@ -380,7 +380,7 @@ def abandon(path, reason, task=None, terminal=None, every=False, user_said=None)
 
 
 # a here-document: its operator, its header line, its body and its end line
-HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n.*?\n[ \t]*\2[ \t]*(?=\n|$)", re.S)
 # the line before a here-document that feeds it to a shell (bash <<EOF): its body is commands
 HEREDOC_TO_SHELL = re.compile(r"(?:^|[\s;&|(])(?:ba|z|da|k)?sh\b[^\n;&|]*$")
 SHELLS = ("sh", "bash", "zsh", "dash", "ksh")
@@ -395,7 +395,8 @@ def strip_heredocs(text):
     for m in HEREDOC.finditer(text):
         head = text[pos:m.start()]
         out.append(head)
-        out.append(m.group(0) if HEREDOC_TO_SHELL.search(head.rsplit("\n", 1)[-1]) else " ")
+        # the rest of the header line stays: it can hold the redirection (cat <<EOF > file)
+        out.append(m.group(0) if HEREDOC_TO_SHELL.search(head.rsplit("\n", 1)[-1]) else f" {m.group(3)} ")
         pos = m.end()
     return "".join(out) + text[pos:]
 
@@ -417,15 +418,22 @@ def is_check_wait(command, depth=0):
     plain = text.translate(UNQUOTED)
     if "orchestration" not in plain or "--wait" not in plain:
         return False
-    text = strip_heredocs(text)
+    return any(runs_check_wait(simple, depth) for simple in simple_commands(text))
+
+
+def simple_commands(text):
+    """The simple commands of a shell text, each a list of words, in order. Here-document bodies that
+    no shell reads are left out, a comment ends at its line, and ; & | ( ) and a newline end a command.
+    A redirection stays among the words (">", "file"). A text that cannot be split yields nothing."""
+    text = strip_heredocs(str(text or "").replace("\\\n", ""))
     try:
         lex = shlex.shlex(text.replace("\n", f" ; {LINE_END} ; "), posix=True, punctuation_chars=True)
         lex.whitespace_split = True
         lex.commenters = ""
         words = list(lex)
     except ValueError:
-        return False
-    simple, comment = [], False
+        return []
+    out, simple, comment = [], [], False
     for word in words + [";"]:
         if word == LINE_END:
             comment = False
@@ -434,12 +442,12 @@ def is_check_wait(command, depth=0):
         elif word.startswith("#"):
             comment = True
         elif word and set(word) <= set(";&|()"):  # a command separator; a redirection (2>&1) holds < or >
-            if runs_check_wait(simple, depth):
-                return True
+            if simple:
+                out.append(simple)
             simple = []
         else:
             simple.append(word)
-    return False
+    return out
 
 
 def runs_check_wait(words, depth):
@@ -458,6 +466,68 @@ def runs_check_wait(words, depth):
                         return True
                     break
     return False
+
+
+WRITE_REDIRECTS = (">", ">>", ">|", "&>", "&>>")
+COPY_TOOLS = ("cp", "mv", "install", "ln")
+PREFIXES = ("sudo", "command", "env", "nohup", "time", "exec")
+
+
+def bash_write_targets(command, cwd, depth=0):
+    """The files a shell command writes in the forms a model uses to edit a file, as absolute paths.
+
+    Seen: a redirection to a file (>, >>, >|, &>), tee, sed -i, perl -i, the destination of cp, mv,
+    install and ln, `git apply` and `patch` (the directory they run in), and the same inside
+    `<shell> -c "<command>"`. `cd <dir>` moves the directory for the commands after it. Not seen: a
+    path that holds a variable, a command substitution or a glob, a write made by a script or by an
+    interpreter (python3 -c, node -e), and rm. The guard hook that uses this fails open."""
+    out, cwd = [], str(cwd or os.getcwd())
+
+    def add(word):
+        if word and not any(c in word for c in "$`*?[{") and not word.startswith(("&", "-")):
+            out.append(os.path.normpath(os.path.join(cwd, os.path.expanduser(word))))
+
+    for words in simple_commands(command):
+        args, skip = [], False
+        for i, word in enumerate(words):
+            if skip:
+                skip = False
+            elif word in WRITE_REDIRECTS:
+                add(words[i + 1] if i + 1 < len(words) else "")
+                skip = True
+            elif set(word) <= set("<>&|") or (word.isdigit() and i + 1 < len(words) and set(words[i + 1]) <= set("<>&|")):
+                skip = "<" in word or word == ">&"  # an input file, or a file descriptor (2>&1)
+            else:
+                args.append(word)
+        while args and (args[0] in PREFIXES or re.match(r"^\w+=", args[0])):
+            args = args[1:]
+        if not args:
+            continue
+        tool, rest = posixpath.basename(args[0]), args[1:]
+        plain = [a for a in rest if not a.startswith("-")]
+        if tool == "cd" and plain:
+            cwd = os.path.normpath(os.path.join(cwd, os.path.expanduser(plain[0])))
+        elif tool == "tee":
+            for a in plain:
+                add(a)
+        elif tool == "sed" and any(a.startswith(("-i", "--in-place")) for a in rest):
+            for a in plain:
+                if os.path.isfile(os.path.join(cwd, os.path.expanduser(a))):
+                    add(a)  # the script (s/a/b/) names no file
+        elif tool == "perl" and any(re.match(r"^-[a-zA-Z]*i", a) for a in rest):
+            for a in plain:
+                if os.path.isfile(os.path.join(cwd, os.path.expanduser(a))):
+                    add(a)
+        elif tool in COPY_TOOLS and len(plain) >= 2:
+            add(plain[-1])
+        elif tool == "patch" or (tool == "git" and plain[:1] in (["apply"], ["am"])):
+            out.append(os.path.join(cwd, "."))  # the files a patch names are in this directory
+        elif tool in SHELLS and depth < 3:
+            for k, opt in enumerate(rest[:-1]):
+                if opt.startswith("-") and not opt.startswith("--") and "c" in opt[1:]:
+                    out += bash_write_targets(rest[k + 1], cwd, depth + 1)
+                    break
+    return out
 
 
 def session_bound(path, state, session_id):
