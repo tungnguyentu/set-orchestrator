@@ -471,6 +471,49 @@ class TestBriefGitLines(ProseBase):
     def test_the_method_line_stays_last(self):
         self.assertTrue(self.brief("--family", "pstack")[-1].startswith("Method skills you may invoke:"))
 
+    def test_a_light_task_names_no_method_skill(self):
+        lines = self.brief("--family", "pstack", "--tier", "light", "--tier-override", "a one-line change")
+        self.assertTrue(lines[-1].startswith("Method: work directly"), lines[-1])
+        self.assertFalse([ln for ln in lines if "Method skills you may invoke" in ln or "/pstack:" in ln or "/poteto-mode" in ln])
+
+    def test_the_method_line_names_each_skill_once_in_the_spelling_of_the_install(self):
+        line = self.brief("--family", "pstack")[-1]
+        self.assertEqual(line.split(":", 1)[1].split(), ["/poteto-mode", "/tdd", "/how", "/why", "/architect",
+                                                         "/blast-radius", "/interrogate"])
+        os.makedirs(os.path.join(self.env["CLAUDE_CONFIG_DIR"], "plugins", "cache", "cursor-plugins", "pstack"))
+        sent = self.ok(self.to("term_w2", "--family", "pstack", "--allow-overlap", "both Tasks only exist in this test"))
+        line = rd(sent["brief"]).splitlines()[-1]
+        self.assertTrue(all(n.startswith("/pstack:") for n in line.split(": ", 1)[1].split()), line)
+        self.assertEqual(len(line.split(": ", 1)[1].split()), 7)
+
+    def test_a_codex_worker_with_the_plugin_gets_the_plugin_spelling(self):
+        os.makedirs(os.path.join(self.env["CODEX_HOME"], "plugins", "cache", "cursor-plugins", "pstack"))
+        sent = self.ok(self.to("term_w4", "--family", "pstack", "--title", "plan-import", "--ownership", "plans/import/outcome.md"))
+        tail = rd(sent["brief"]).splitlines()[-2:]
+        self.assertEqual(tail[0], "Method skills you may invoke: /pstack:in-your-own-words /pstack:sharpen "
+                                  "/pstack:figure-it-out /pstack:how /pstack:why")
+        self.assertTrue(tail[1].startswith("Plan Task: first /pstack:in-your-own-words"), tail[1])
+
+    def test_method_sets_the_skills_and_a_resend_keeps_them(self):
+        sent = self.ok(self.to("term_w1", "--family", "pstack", "--method", "correct,tdd"))
+        self.assertEqual(rd(sent["brief"]).splitlines()[-1], "Method skills you may invoke: /correct /tdd")
+        self.assertEqual(self.entries()[0]["method"], "correct,tdd")
+        again = self.ok(self.to("term_w1", "--family", "pstack", "--task", sent["taskId"], "--resend"))
+        self.assertEqual(rd(again["brief"]).splitlines()[-1], "Method skills you may invoke: /correct /tdd")
+
+    def test_an_unknown_method_skill_creates_nothing(self):
+        r = self.to("term_w1", "--family", "pstack", "--method", "swarm")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("--method", r.stderr)
+        self.assertEqual(self.entries(), [])
+
+    def test_a_light_task_that_owns_only_plans_gets_the_subagent_note(self):
+        r = self.to("term_w1", "--tier", "light", "--tier-override", "an operation", "--ownership", "plans/ops/**")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("local-task", r.stderr)
+        r = self.to("term_w2", "--tier", "light", "--tier-override", "a one-line change")
+        self.assertNotIn("local-task", r.stderr)
+
 
 # ---- a retry keeps the failed Task's shape, and a failed title needs --retry-of -----------------
 class TestRetryHygiene(ProseBase):

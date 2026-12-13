@@ -376,7 +376,8 @@ class DispatchBase(Repo):
         wr(self.orca, FAKE_ORCA)
         os.chmod(self.orca, os.stat(self.orca).st_mode | stat.S_IEXEC)
         self.log = os.path.join(self.tmp, "orca.log")
-        self.env = {"FAKE_ORCA_LOG": self.log, "CLAUDE_CONFIG_DIR": os.path.join(self.tmp, "cfg")}
+        self.env = {"FAKE_ORCA_LOG": self.log, "CLAUDE_CONFIG_DIR": os.path.join(self.tmp, "cfg"),
+                    "CODEX_HOME": os.path.join(self.tmp, "codex")}  # no real install decides a brief
         self.spec = os.path.join(self.tmp, "spec.md")
 
     def write_spec(self, n):

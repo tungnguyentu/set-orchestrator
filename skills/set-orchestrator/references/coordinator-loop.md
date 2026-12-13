@@ -124,7 +124,7 @@ When the user runs the application, sees an error and pastes it back, the user i
   - Say in one line at `on` that you dispatch it. Dispatch it before the first Task that changes something a user can see.
   - Title `verification-skill-<app>` (not `verify-…`, which is for the evaluator), tier `heavy`, Ownership the `verify-<app>` skill directory.
   - Done-when: the skill starts the real application and reaches at least 3 features the way a user does. Its report holds the proof of one full run.
-  - With pstack the worker runs `/pstack:create-verification-skill`. Without pstack the spec asks for the same content: how to start the application, how to reach each feature, what proof to capture, and a feature map.
+  - With pstack the worker runs `/pstack:create-verification-skill`: dispatch with `--method create-verification-skill`. Without pstack the spec asks for the same content: how to start the application, how to reach each feature, what proof to capture, and a feature map.
   - The worker starts the application on its usual development port and never touches real data or a production target.
   - When features moved or the map is wrong, dispatch `/pstack:maintain-verification-skill` the same way. Tasks that do not need the application may run in parallel.
 - Never hand the user a check that an agent can run. When a report says "please test" or "I could not run it", do not forward that. Dispatch a `verify-<title>` Task to another worker with the verification skill. Report to the user only what that Task proved or could not prove.
@@ -172,19 +172,28 @@ A correction written into the next brief is forgotten by the next worker. The sa
 3. Prose: one line in the project's `AGENTS.md` or `CLAUDE.md`, or in the verification skill's feature map. Use it only when layers 1 and 2 cannot hold the rule.
 4. Human review: the last layer, for what the first three still miss.
 
-With pstack the worker runs `/pstack:correct` for this Task. Name the two occurrences (Task ids) in the spec, and prove the new check fails on the old mistake. Search `worklog.py` for the mistake first. A third occurrence means the earlier fix sat in too low a layer.
+With pstack the worker runs `/pstack:correct` for this Task: dispatch with `--method correct`. Name the two occurrences (Task ids) in the spec, and prove the new check fails on the old mistake. Search `worklog.py` for the mistake first. A third occurrence means the earlier fix sat in too low a layer.
 
 The same holds for a verifier. The user or a later Task may find a defect in work that a verify Task passed. Then do not only fix the defect. Read that verify Task's report and transcript (`worker-read --dispatch <id> --source transcript`). Find the point where its judgment differed from the user's. Perhaps it did not open the feature, passed a defect it saw, or tested one case only. Write that case into the feature map as a check with the expected result. A verifier improves by such concrete cases, not by a brief that says "be thorough".
 
 ## Own subagent or a worker
 
-A worker in another terminal costs a brief, a checklist, a wait and a settlement. Use it for every change to the product. For read-only side work, start your own subagent when the session has a subagent tool. Otherwise do the work yourself or dispatch it.
+A worker in another terminal costs a brief, a checklist, a wait and a settlement. Use it for every change to the product. Your own subagent does two kinds of work, when the session has a subagent tool. Otherwise do the work yourself or dispatch it.
 
-Start your own subagent when all of these hold:
+Read-only side work. Start your own subagent when all of these hold:
 
 - the work changes no file in the pane (no edit, no commit, no migration, no generated file),
 - you need the result now to write a spec, to answer the user, or to judge a worker's result,
 - the result is a short report, not a diff.
+
+A small Task that changes no product file. The user decided that such work does not need a worker. Start your own subagent when all of these hold:
+
+- the work is an operation, not a change to the product: data on a test server, a backup, a query, a script run, a report,
+- every file it writes is under `plans/` or outside the pane, and it makes no commit of product code (the guard hook denies the rest),
+- it takes less than about ten minutes and needs no running application that a worker holds,
+- it is no analysis or plan (that is the planner's) and no `verify-` Task (that is the evaluator's).
+
+Give that subagent the user's words, the exact target (host, database, path) and what must stay untouched. An operation on production, or one that deletes data without a backup step, still needs the user's words. Check its result yourself, because no gate does: run the command that proves it. Then record it: `python3 scripts/orch_state.py local-task <state> --title "<t>" --result "<what was done and how you checked it>" (--request <id> | --no-request "<reason>") [--report <path>]`. It prints the `request-close` command, and `orch_state.py report` lists the work under "Local Tasks".
 
 Never use it for the user's analysis or plan when the roster has a planner. Typical cases:
 
@@ -199,10 +208,10 @@ Dispatch to a worker instead when the work edits product code, tests, configurat
 
 Rules for your own subagent:
 
-- Say in its prompt that it is read-only and name the files or the question. Do not pass the whole conversation.
+- For side work, say in its prompt that it is read-only and name the files or the question. Do not pass the whole conversation.
 - Set its model explicitly: a small model for search and log reading, a `heavy` model for a review or a design comparison.
 - It never closes a Task. Only the frozen `settle.sh` closes a finished Task, and a subagent review does not replace the acceptance commands.
-- It is not a Task: create no Dispatch or work-log entry for it. Name it in your report to the user when its result changed a decision.
+- Side work is not a Task: create no Dispatch or work-log entry for it. Name it in your report to the user when its result changed a decision. A small Task gets its `local-task` record.
 - If it reports that a change is needed, write a spec and dispatch a Task. Do not let it make the change, and do not make it yourself.
 
 ## Loop steps in detail (numbering matches SKILL.md)

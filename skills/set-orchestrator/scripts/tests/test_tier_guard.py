@@ -229,23 +229,25 @@ class TestRoleGuard(TierBase):
         self.assertEqual(self.to("term_w4", "--title", "plan-import flow", "--family", "pstack",
                                  "--ownership", "plans/import/outcome.md").returncode, 0)
         b = self.brief()
-        self.assertIn("Plan Task: first /pstack:in-your-own-words", b)
-        self.assertIn(" /pstack:sharpen ", b.split("Method skills you may invoke:")[1].splitlines()[0] + " ")
+        self.assertIn("Plan Task: first /in-your-own-words", b)
+        self.assertIn(" /sharpen ", b.split("Method skills you may invoke:")[1].splitlines()[0] + " ")
         self.assertNotIn("Long Task:", b)
 
     def test_brief_names_the_pstack_skills_of_a_verify_and_a_docs_task(self):
         self.assertEqual(self.to("term_w1", "--title", "verify-fix app", "--family", "pstack").returncode, 0)
-        self.assertIn("Verify Task: /pstack:statechart", self.brief())
+        self.assertIn("Verify Task: /statechart", self.brief())
         self.assertEqual(self.to("term_w2", "--title", "docs-readme", "--family", "pstack", "--task", "task_d",
                                  "--allow-overlap", "both Tasks only exist in this test").returncode, 0)
 
     def test_long_task_keeps_a_decision_log_and_other_families_get_no_line(self):
         self.assertEqual(self.to("term_w2", "--tier", "heavy", "--family", "pstack").returncode, 0)
-        self.assertIn("Long Task: keep a decision log with /pstack:show-me-your-work", self.brief())
+        self.assertIn("Long Task: keep a decision log with /show-me-your-work", self.brief())
 
     def test_standard_task_and_other_family_get_no_kind_line(self):
         self.assertEqual(self.to("term_w1", "--tier", "standard", "--family", "pstack").returncode, 0)
-        self.assertNotIn("Task: ", self.brief().split("Method skills you may invoke:")[1])
+        line = self.brief().split("Method skills you may invoke:")[1]
+        self.assertNotIn("Task: ", line)
+        self.assertEqual(len(line.split()), 7, line)  # the build skills once, in one spelling
         self.assertEqual(self.to("term_w2", "--tier", "heavy", "--family", "ak", "--task", "task_a",
                                  "--allow-overlap", "both Tasks only exist in this test").returncode, 0)
 

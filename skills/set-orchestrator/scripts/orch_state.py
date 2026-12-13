@@ -29,6 +29,20 @@
                                                  Exit 2 on an empty path or empty words, a missing state file,
                                                  the whole pane (".", the pane itself: use --path '*'), and a
                                                  path outside the pane (never denied, so nothing to record)
+  orch_state.py method-lines --family F --title "<t>" --tier T --agent A --plugin 0|1 [--method "<a,b>"|none]
+                                                 print the brief lines that name the method skills of one Task
+                                                 (pstack only; another family prints nothing). A light Task gets
+                                                 "Method: work directly" and no skill. plan-, verify- and docs-
+                                                 Tasks get their own skills. --method sets the list for this
+                                                 Task. Names are /pstack:<n> when the worker's agent has pstack
+                                                 as a plugin (--plugin 1), else /<n>. Exit 2 on an unknown name
+  orch_state.py local-task STATE --title "<t>" --result "<what was done and how you checked it>"
+                           (--request <r1>[,<r2>] | --no-request "<reason>") [--report <path>]
+                                                 record work that your own subagent did without a worker
+                                                 (it changed no product file): local_tasks[] = {id, title,
+                                                 result, request, no_request, report, at}. Never a Dispatch.
+                                                 Prints the id and the request-close command. Exit 2 on a
+                                                 missing title or result, or a request that is not open
   orch_state.py bind-pending STATE               set bind_pending: the next guard hook or Stop check binds the
                                                  Claude session of its input as session_id. on.sh, dispatch.sh
                                                  and settle.sh run it; after /clear or a resume, run it yourself
@@ -528,6 +542,93 @@ def bash_write_targets(command, cwd, depth=0):
                     out += bash_write_targets(rest[k + 1], cwd, depth + 1)
                     break
     return out
+
+
+# the pstack skills a worker may be told to run, and the ones each kind of Task needs
+METHOD_SKILLS = ("poteto-mode", "architect", "how", "why", "tdd", "blast-radius", "interrogate", "sharpen",
+                 "in-your-own-words", "figure-it-out", "statechart", "benchmark-checklist", "show-me-your-work",
+                 "technical-writing", "unslop", "create-verification-skill", "maintain-verification-skill", "correct")
+BUILD_SKILLS = ("poteto-mode", "tdd", "how", "why", "architect", "blast-radius", "interrogate")
+KIND_SKILLS = {  # title prefix -> (skills, the line that says when to run them; {p} is the command prefix)
+    "plan-": (("in-your-own-words", "sharpen", "figure-it-out", "how", "why"),
+              "Plan Task: first {p}in-your-own-words (restate the goal), then {p}sharpen on the request; for a "
+              "large migration {p}figure-it-out. Write no product code."),
+    "verify-": (("interrogate", "statechart", "benchmark-checklist", "how"),
+                "Verify Task: {p}statechart when the change moves something between states (approval, payment, "
+                "retry); {p}benchmark-checklist when a Done-when item is a measured number."),
+    "docs-": (("technical-writing", "unslop", "how"),
+              "Docs Task: {p}technical-writing, then {p}unslop on the text you wrote."),
+}
+WORK_DIRECTLY = ("Method: work directly. Read the code around the target, make the change, run the Acceptance command "
+                 "and review your own diff before you finish. Invoke no method skill for this Task.")
+
+
+def method_lines(family, title, tier, agent, plugin, method=None):
+    """The brief lines that name the method skills of one Task. Raises ValueError on a bad --method.
+
+    A pstack skill runs only when the message the worker received holds its command, so the brief must
+    name each one, and every name costs the worker context. Hence only the skills of the Task's kind
+    and tier, in one spelling: /pstack:<name> when the worker's agent has pstack as a plugin (Claude
+    Code, Codex), /<name> for plain skills (Pi, OpenCode). A light Task names none."""
+    if family != "pstack":
+        return []
+    p = "/pstack:" if plugin else "/"  # the caller knows how this worker's agent has pstack installed
+    kind = next((k for k in KIND_SKILLS if str(title or "").lower().startswith(k)), None)
+    long_task = kind is None and tier in ("heavy", "frontier")
+    extra = []
+    if method is not None:
+        chosen = [n.strip() for n in str(method).split(",")]
+        if chosen == ["none"]:
+            return [WORK_DIRECTLY]
+        bad = [n for n in chosen if n not in METHOD_SKILLS]
+        if bad or not chosen:
+            raise ValueError(f"--method takes names from this list, separated by commas, or none: "
+                             f"{', '.join(METHOD_SKILLS)} (got '{method}')")
+        skills = tuple(dict.fromkeys(chosen))
+    elif kind:
+        skills, line = KIND_SKILLS[kind]
+        extra = [line.format(p=p)]
+    elif tier == "light":
+        return [WORK_DIRECTLY]
+    else:
+        skills = BUILD_SKILLS + (("show-me-your-work", "figure-it-out") if long_task else ())
+    if long_task and "show-me-your-work" in skills:
+        extra = [f"Long Task: keep a decision log with {p}show-me-your-work and name its path in your report."]
+    return ["Method skills you may invoke: " + " ".join(p + n for n in skills)] + extra
+
+
+def local_task(path, title, result, requests=None, no_request=None, report=None):
+    """Record work the orchestrator's own subagent did without a worker. Returns the new record.
+
+    Such work changes no product file (an operation on a test server, a report under plans/), so it has
+    no Dispatch, no checklist and no gate. The record keeps it in the final report and gives the request
+    its evidence. Raises ValueError with the fix, before anything is written."""
+    title, result = " ".join(str(title or "").split()), " ".join(str(result or "").split())
+    ids = [i for i in re.split(r"[\s,]+", str(requests or "")) if i]
+    why = " ".join(str(no_request or "").split())
+    if not title:
+        raise ValueError('--title "<what the subagent did>" is required')
+    if not result:
+        raise ValueError('--result "<what was done and how you checked it>" is required: you verify a '
+                         "subagent's work yourself, since no gate does")
+    if bool(ids) == bool(why):
+        raise ValueError('give exactly one of --request <id>[,<id>] and --no-request "<reason>"')
+    made = []
+
+    def mutate(state):
+        if ids:
+            _, err = request_check(state, ids)
+            if err:
+                raise ValueError(err)
+        rows = [r for r in state.get("local_tasks") or [] if isinstance(r, dict)]
+        rec = {"id": f"local_{len(rows) + 1}", "title": title, "result": result, "at": now_ts()}
+        for key, val in (("request", ids), ("no_request", why), ("report", str(report or "").strip())):
+            if val:
+                rec[key] = val
+        state["local_tasks"] = rows + [rec]
+        made.append(rec)
+    locked_update(path, mutate)
+    return made[0]
 
 
 def session_bound(path, state, session_id):
@@ -1494,6 +1595,10 @@ def report_lines(state):
     allowed = allowed_edits(state)
     out.append(f"Edits the user allowed ({len(allowed)}):")
     out += [f"- {one_line(e.get('path'), 200)} (the user said: \"{one_line(e.get('user_said'), 200)}\")" for e in allowed]
+    local = [r for r in state.get("local_tasks") or [] if isinstance(r, dict)]
+    out.append(f"Local Tasks ({len(local)}):")  # done by the orchestrator's own subagent, no worker and no gate
+    out += [f"- {cell(r.get('id'))} {one_line(r.get('title'), 120)}: {one_line(r.get('result'), 300)}"
+            + (f" (report: {one_line(r.get('report'), 200)})" if r.get("report") else "") for r in local]
     gone = [d for d in rows if d.get("status") == "abandoned"]
     out.append(f"Abandoned ({len(gone)}):")
     out += [f"- {cell(d.get('task_id'))} {cell(task_title(d))}: {one_line(d.get('abandon_reason'), 300) or '-'} "
@@ -1891,6 +1996,26 @@ def main(argv):
             print(f"abandon: {e}", file=sys.stderr)
             return 2
         print(json.dumps({"abandoned": len(hit), "tasks": hit}))
+        return 0
+    if cmd in ("method-lines", "local-task"):
+        rest = argv[2:] if cmd == "method-lines" else argv[3:]
+        opts = {rest[i]: (rest[i + 1] if i + 1 < len(rest) else "") for i in range(0, len(rest), 2)}
+        try:
+            if cmd == "method-lines":
+                for line in method_lines(opts.get("--family"), opts.get("--title"), opts.get("--tier"),
+                                         opts.get("--agent"), opts.get("--plugin") == "1", opts.get("--method")):
+                    print(line)
+            else:
+                rec = local_task(argv[2], opts.get("--title"), opts.get("--result"), opts.get("--request"),
+                                 opts.get("--no-request"), opts.get("--report"))
+                close = ""
+                if rec.get("request"):
+                    close = (f"python3 {os.path.abspath(__file__)} request-close {argv[2]} {' '.join(rec['request'])} "
+                             f"--done \"<what you told the user>\" --evidence \"{rec['id']}: <what a reader can check>\"")
+                print(json.dumps({"id": rec["id"], "next": close}, ensure_ascii=False))
+        except ValueError as e:
+            print(f"{cmd}: {e}", file=sys.stderr)
+            return 2
         return 0
     if cmd == "bind-pending":
         bind_pending(argv[2])

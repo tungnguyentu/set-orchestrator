@@ -372,9 +372,9 @@ class TestDispatchRecordsBaseline(GuardBase):
 
     def test_pstack_brief_names_the_commands_a_worker_may_invoke(self):
         last = self.brief_of(self.to("term_w1", "--family", "pstack")).splitlines()[-1]
-        for word in ("/pstack:poteto-mode", "/pstack:architect", "/pstack:how", "/pstack:why", "/pstack:tdd",
-                     "/pstack:blast-radius", "/pstack:interrogate", "/poteto-mode"):
+        for word in ("/poteto-mode", "/architect", "/how", "/why", "/tdd", "/blast-radius", "/interrogate"):
             self.assertIn(word, last.split())  # a separate word, no punctuation attached
+        self.assertNotIn("/pstack:poteto-mode", last.split())  # one spelling: this config dir holds no plugin
         self.assertIn("Skill family: `pstack`", rd(os.path.join(self.repo, ".orca", "worker-contract.md")))
 
     def test_other_families_get_no_such_line(self):

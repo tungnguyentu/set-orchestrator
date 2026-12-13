@@ -11,9 +11,17 @@
 #     [--family ak|ce|superpowers|pstack|none] [--orca <exe>] [--force-checklist] [--resend] [--accept-gate-change] [--dry-run] \
 #     --tier light|standard|heavy|frontier [--tier-override "<reason>"] [--frontier-accepted "<user's words>"] \
 #     [--max-per-context N] [--keep-context "<reason>"] [--role-override "<reason>"] [--allow-overlap "<reason>"] \
-#     [--send-busy "<reason>"] [--no-commit] (--request <r1>[,<r2>...] | --no-request "<reason>")
+#     [--send-busy "<reason>"] [--no-commit] [--method "<skill>[,<skill>]"|none] (--request <r1>[,<r2>...] | --no-request "<reason>")
 #
 # Orca executable: --orca, else orch_state.py orca-exe (the lookup every script shares).
+# Method skills (family pstack): the brief names only the skills of the Task's kind and tier (orch_state.py
+# method-lines). A light Task names none and says "Method: work directly". Titles that start with plan-, verify-
+# or docs- get their own skills. --method "<a,b>" sets the list for this Task (a /pstack:correct or
+# create-verification-skill Task), --method none names no skill; an unknown name is exit 2. The names are
+# /pstack:<n> when the worker's agent has pstack as a plugin (Claude Code: the orchestrator's config dir;
+# Codex: ${CODEX_HOME:-$HOME/.codex}), else /<n> (plain skills: Pi, OpenCode).
+# A light Task whose Ownership is only under plans/ changes no product file: a note says that your own
+# subagent can do it without a worker (coordinator-loop.md, "Own subagent or a worker").
 # Input checks (exit 2, nothing created): --change must not hold the Method line ("Method skills you may invoke:
 # /..."; a Task about that line may name it), a contract marker, or a line or sentence of 40 characters or more of
 # the worker contract or of a Method or Context cell of references/skill-families.md, because the pane's contract
@@ -128,7 +136,7 @@ SELF="${ORCA_TERMINAL_HANDLE:-${ORCA_AGENT_SESSION_ID:+orca_session_id:$ORCA_AGE
 TIER=""; TIER_OVERRIDE=""; FRONTIER_QUOTE=""; OVERRIDE_GIVEN=0; QUOTE_GIVEN=0; ROLE_OVERRIDE=""; ROLE_GIVEN=0
 MAX_CTX=""; MAX_GIVEN=0; KEEP_CONTEXT=""; KEEP_GIVEN=0
 HARD_CTX=6  # Tasks one Claude context may take since its last reset; --keep-context stops working here
-RETRY_OF=""; OVERLAP_OK=""; OVERLAP_GIVEN=0; SEND_BUSY=""; SEND_BUSY_GIVEN=0
+RETRY_OF=""; OVERLAP_OK=""; OVERLAP_GIVEN=0; SEND_BUSY=""; SEND_BUSY_GIVEN=0; METHOD=""; METHOD_GIVEN=0; METHOD_OUT=""
 IDLE_MS=10000  # how long a terminal gets to report tui-idle before the Task is refused (exit 12)
 REQ_IDS=(); REQ_RAW=""; REQ_GIVEN=0; NO_REQUEST=""; NO_REQ_GIVEN=0
 WAVE=1; ATTEMPT=1; ATTEMPT_GIVEN=0; FAMILY=""; ORCA=""; FORCE_CL=0; DRY=0; RESEND=0; ACCEPT_GATE=(); NO_COMMIT=0
@@ -175,7 +183,8 @@ ${2:-}"; REQ_GIVEN=1; shift; [ $# -eq 0 ] || shift ;;
     --keep-context) KEEP_CONTEXT="${2:-}"; KEEP_GIVEN=1; shift 2 ;;
     --no-commit) NO_COMMIT=1; shift ;;
     --send-busy) SEND_BUSY="${2:-}"; SEND_BUSY_GIVEN=1; shift 2 ;;
-    -h|--help) sed -n '2,120p' "$0"; exit 0 ;;
+    --method) METHOD="${2:-}"; METHOD_GIVEN=1; shift 2 ;;
+    -h|--help) sed -n '2,128p' "$0"; exit 0 ;;
     *) die "unknown argument $1" ;;
   esac
   # a flag that takes a value came last: "shift 2" failed and shifted nothing
@@ -310,6 +319,26 @@ fi
 
 W_AGENT="$(python3 "$ST" worker-info "$STATE" "$TO" agent 2>/dev/null || true)"; [ -n "$W_AGENT" ] || W_AGENT="$AGENT"
 W_AGENT="$(printf '%s' "$W_AGENT" | tr '[:upper:]' '[:lower:]')"  # agent names match without case
+# the method skills this brief names; a resend keeps the list the Task was sent with
+if [ "$METHOD_GIVEN" = 0 ] && [ -n "$TASK" ]; then
+  METHOD="$(python3 "$ST" get "$STATE" "$TASK" method 2>/dev/null || true)"; [ -z "$METHOD" ] || METHOD_GIVEN=1
+fi
+PS_PLUGIN=0  # 1: this worker's agent has pstack as a plugin, so its skills are /pstack:<name>
+case "$W_AGENT" in
+  claude*) compgen -G "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/cache/*/pstack" >/dev/null 2>&1 && PS_PLUGIN=1 ;;
+  codex*) compgen -G "${CODEX_HOME:-$HOME/.codex}/plugins/cache/*/pstack" >/dev/null 2>&1 && PS_PLUGIN=1 ;;
+esac
+METHOD_ARGS=(); [ "$METHOD_GIVEN" = 0 ] || METHOD_ARGS=(--method "$METHOD")
+METHOD_OUT="$(python3 "$ST" method-lines --family "$FAMILY" --title "$TITLE" --tier "$TIER" --agent "$W_AGENT" --plugin "$PS_PLUGIN" ${METHOD_ARGS[@]+"${METHOD_ARGS[@]}"})" || exit 2
+case "$TIER:$(printf '%s' "$TITLE" | tr '[:upper:]' '[:lower:]')" in
+  light:plan-*|light:verify-*|light:docs-*) ;;
+  light:*)
+    if python3 -c 'import re,sys
+t = [x for x in re.split(r"[\s,]+", sys.argv[1]) if x]
+sys.exit(0 if t and all(x.startswith("plans/") for x in t) else 1)' "$OWN" 2>/dev/null; then
+      echo "dispatch.sh: note: this light Task owns only files under plans/, so it changes no product file. Your own subagent can do such work without a worker; record it with: python3 $ST local-task $STATE --title \"<t>\" --result \"<what was done and how you checked it>\" --request <id> (coordinator-loop.md, Own subagent or a worker)." >&2
+    fi ;;
+esac
 case "$W_AGENT" in
   claude*)
     CTX_N="$(python3 "$ST" tasks-since-reset "$STATE" "$TO" ${EXCLUDE[@]+"${EXCLUDE[@]}"})"
@@ -642,22 +671,9 @@ else
 fi
 [ "$IS_VERIFY" = 0 ] || echo "Verify: be skeptical. Use the product the way a user does (run it, open the screen, call the endpoint), not only the tests, and pass or fail each Done-when item hard: no partial pass." >> "$BRIEF"
 # pstack skills set disable-model-invocation: Claude Code lets a worker call one only when the message it
-# received holds the command as a separate word, so the brief must carry them (plugin and plain-skill names).
-case "$FAMILY" in
-  pstack)
-    PS_NAMES="poteto-mode architect how why tdd blast-radius interrogate sharpen in-your-own-words figure-it-out statechart benchmark-checklist show-me-your-work technical-writing unslop create-verification-skill maintain-verification-skill correct"
-    PS_LINE="Method skills you may invoke:"
-    for n in $PS_NAMES; do PS_LINE="$PS_LINE /pstack:$n"; done
-    for n in $PS_NAMES; do PS_LINE="$PS_LINE /$n"; done
-    echo "$PS_LINE" >> "$BRIEF"
-    # the skills that fit this kind of Task, named in the brief so the worker does not have to remember them
-    case "$(printf '%s' "$TITLE" | tr '[:upper:]' '[:lower:]')" in
-      plan-*) echo "Plan Task: first /pstack:in-your-own-words (restate the goal), then /pstack:sharpen on the request; for a large migration /pstack:figure-it-out. Write no product code." >> "$BRIEF" ;;
-      verify-*) echo "Verify Task: /pstack:statechart when the change moves something between states (approval, payment, retry); /pstack:benchmark-checklist when a Done-when item is a measured number." >> "$BRIEF" ;;
-      docs-*) echo "Docs Task: /pstack:technical-writing, then /pstack:unslop on the text you wrote." >> "$BRIEF" ;;
-      *) case "$TIER" in heavy|frontier) echo "Long Task: keep a decision log with /pstack:show-me-your-work and name its path in your report." >> "$BRIEF" ;; esac ;;
-    esac ;;
-esac
+# received holds the command as a separate word, so the brief names them. Every name costs the worker
+# context: orch_state.py method-lines picks the skills of this Task's kind and tier, none for a light Task.
+printf '%s\n' "$METHOD_OUT" | sed '/^$/d' >> "$BRIEF"
 "$ORCA" terminal wait --terminal "$TO" --for tui-idle --timeout-ms 120000 --json >/dev/null 2>&1 || true
 if ! orca_json terminal send --terminal "$TO" --text "$(cat "$BRIEF")" --enter --wait-submit 15 --json >/dev/null; then
   upsert "{\"task_id\": $(jstr "$TASK"), \"status\": \"send_failed\"}"; exit 1
@@ -669,5 +685,6 @@ TAB="$(python3 -c 'import sys; s=f"{sys.argv[1]} · {sys.argv[2]}"; print(s if l
 # title is the tab name; task_title is the Task's own title, which settle.sh reads to tell a
 # verify- Task (its acceptance may be the whole suite) from an implement Task (it may not).
 upsert "{\"task_id\": $(jstr "$TASK"), \"status\": \"active\", \"title\": $(jstr "$TAB"), \"task_title\": $(jstr "$TITLE")}"
+[ "$METHOD_GIVEN" = 0 ] || upsert "{\"task_id\": $(jstr "$TASK"), \"method\": $(jstr "$METHOD")}"
 python3 -c 'import json,sys; print(json.dumps(dict(zip(["ok","taskId","dispatchId","terminal","specHash","checklist","report","brief","state","gateHash","settle"],[True]+sys.argv[1:]))))' \
   "$TASK" "$DISPATCH" "$TO" "$SPEC_HASH" "$CHECKLIST" "$REPORT" "$BRIEF" "$STATE" "$GATE_HASH" "$GATE_SETTLE"
