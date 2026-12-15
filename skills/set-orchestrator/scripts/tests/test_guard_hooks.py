@@ -872,5 +872,79 @@ class TestClearKeepsTheBinding(HookBase):
         self.assertIn("ORCHESTRATOR ROLE ACTIVE", self.run_hook(RESUME, ""))  # no input at all, as before
 
 
+ANSWER = ("Theo plan, giới hạn được tính trên từng dòng con chứ không trên cả công trình. Cột `asset_code` hiện là "
+          "nvarchar(4000), còn TT 7 sau khi gộp khoảng 55.000 ký tự nên vẫn qua trần 64.000 ký tự của mỗi dòng. "
+          "Vì vậy công trình có bao nhiêu mã cũng không bị vượt giới hạn của API.")
+
+
+class TestAnswerNeedsALookup(StopBase):
+    """An answer that states facts about the product must come from a turn that read something."""
+
+    def turn(self, *tools, prompt="phần ký tự đang để như nào ?"):
+        """A transcript whose last turn holds these tool calls: (name, input) pairs."""
+        path = os.path.join(self.tmp, "transcript.jsonl")
+        rows = [{"type": "user", "message": {"content": "an earlier prompt"}},
+                {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "/x/old.cs"}}]}},
+                {"type": "user", "message": {"content": [{"type": "text", "text": prompt}]}}]
+        for name, inp in tools:
+            rows.append({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": name, "input": inp}]}})
+            rows.append({"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}})
+        wr(path, "\n".join(json.dumps(r) for r in rows) + "\n")
+        return path
+
+    LEDGER = (("Bash", {"command": "python3 /s/scripts/orch_state.py request-restate '/c/st.json' r85 --text \"Trả lời\""}),
+              ("Poll", {}),
+              ("REPL", {"code": "await Bash({command: `python3 ${S}/scripts/orch_state.py request-close '${ST}' r85 --done \"theo plan\"`})"}),
+              ("Read", {"file_path": "/c/orchestrator/ask-hook/term_self.json.txt"}))
+
+    def test_an_answer_from_a_turn_that_read_something_is_not_blocked(self):
+        for tool in (("Read", {"file_path": "/pane/backend/Snapshot.cs"}), ("Grep", {"pattern": "MaxLength"}),
+                     ("Bash", {"command": "git grep -n 4000 main -- backend"}), ("Agent", {"prompt": "measure the row"}),
+                     ("mcp__serena__find_symbol", {"name": "Normalizer"}),
+                     ("Bash", {"command": "python3 /s/scripts/worklog.py search limit --state /c/st.json"}),
+                     ("Bash", {"command": "python3 /s/scripts/orch_state.py report /c/st.json"}),
+                     ("Bash", {"command": "bash /s/scripts/dispatch.sh --to term_w1 --title x"})):
+            out = self.stop(ANSWER, transcript_path=self.turn(*self.LEDGER, tool))
+            self.assertEqual(out, "", tool)
+
+    def test_a_short_or_factless_message_is_not_blocked(self):
+        for message in ("Đã giao cho claude-1, tôi đang chờ kết quả.", "Vâng, tôi làm ngay.",
+                        "Tôi sẽ giao worker sửa phần kiểm tra của API rồi báo lại anh khi worker làm xong và tôi đã chạy "
+                        "lệnh nghiệm thu. Trong lúc đó anh không cần làm gì thêm, tôi sẽ tự theo dõi và tự xử lý nếu worker "
+                        "hỏi lại hoặc báo lỗi trong quá trình làm việc này."):
+            self.assertEqual(self.stop(message, transcript_path=self.turn(*self.LEDGER)), "", message)
+
+    def test_no_transcript_or_a_continued_stop_is_not_blocked(self):
+        self.assertEqual(self.stop(ANSWER), "")
+        self.assertEqual(self.stop(ANSWER, transcript_path=os.path.join(self.tmp, "missing.jsonl")), "")
+        self.assertEqual(self.stop(ANSWER, transcript_path=self.turn(*self.LEDGER), stop_hook_active=True), "")
+
+    def test_another_session_is_not_blocked(self):
+        self.assertEqual(self.stop(ANSWER, transcript_path=self.turn(*self.LEDGER), session_id="sess_other"), "")
+
+    def test_an_answer_from_a_turn_that_only_wrote_the_ledger_is_blocked_once(self):
+        path = self.turn(*self.LEDGER)
+        reason = self.blocked(self.stop(ANSWER, transcript_path=path))
+        note = reason.split("read ", 1)[1].split(" with the Read tool")[0]
+        text = open(note, encoding="utf-8").read()
+        for want in ("read nothing", "plan", "estimate", "not checked"):
+            self.assertIn(want, text)
+        self.assertEqual(self.stop(ANSWER, transcript_path=path), "")  # the same message is not blocked twice
+
+    def test_an_answer_from_a_turn_with_no_tool_call_is_blocked(self):
+        self.blocked(self.stop(ANSWER, transcript_path=self.turn()))
+
+    def test_the_fact_check_comes_before_the_wait_check_and_never_with_it(self):
+        self.write_state(dispatches=[OPEN])
+        out = self.stop(ANSWER, tasks=[], transcript_path=self.turn(*self.LEDGER))
+        self.assertIn("read", self.blocked(out))  # one block, the fact check
+
+    def test_a_question_block_also_asks_for_the_facts_behind_it(self):
+        reason = self.blocked(self.stop(ANSWER + "\n\nq34: anh có muốn tôi giao worker làm phương án này không?",
+                                        transcript_path=self.turn(("Bash", {"command": "git grep -n funding main"}))))
+        note = reason.split("read ", 1)[1].split(" with the Read tool")[0]
+        self.assertIn("estimate", open(note, encoding="utf-8").read())
+
+
 if __name__ == "__main__":
     unittest.main()

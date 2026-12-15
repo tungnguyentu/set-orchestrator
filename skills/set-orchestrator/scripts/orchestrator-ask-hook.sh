@@ -57,6 +57,12 @@
 #   hash is in <state dir>/ask-hook/<state file name>.wait until a Stop (any Stop) sees a live wait or
 #   no open Dispatch. Both checks live in this one script, because Claude Code runs the hooks
 #   of one event in parallel: two scripts could both block the same stop. The question comes first.
+#   An answer needs a lookup: when the last message asks nothing, is 200 characters or longer and holds a
+#   number of two or more digits or a code span, and the turn made no tool call but ledger writes
+#   (orch_state.py request-*, question-*), the stop is blocked once per message with a note that says
+#   to look each fact up (code, file, database) and to write what was confirmed and what is corrected.
+#   This check comes before the wait check, so one stop gets one block. The note of a blocked question
+#   also says to look up the numbers the question rests on.
 #   SessionEnd (no matcher): when the reason is "clear" and the session that ends is the one the state
 #   is bound to, it sets bind_pending, so the session /clear starts in this terminal is bound by the
 #   next hook call. Any other end, and a clear of another session, changes nothing.
@@ -95,15 +101,17 @@ def words(text):
     return re.findall(r"\w+", text)
 
 
-def ran_worklog(transcript):
-    """True when the current turn (everything after the last user prompt) already called worklog.py."""
+def turn_tools(transcript):
+    """The tool calls of the current turn (everything after the last user prompt) as (name, input JSON)
+    pairs, newest first. None when the transcript cannot be read."""
     try:
         with open(transcript, "rb") as f:
             f.seek(0, 2)
             f.seek(max(0, f.tell() - 600_000))
             lines = f.read().decode("utf-8", "replace").splitlines()
     except Exception:
-        return False
+        return None
+    out = []
     for raw in reversed(lines):
         try:
             e = json.loads(raw)
@@ -112,12 +120,69 @@ def ran_worklog(transcript):
         content = (e.get("message") or {}).get("content")
         if e.get("type") == "user":
             if isinstance(content, str) or any(isinstance(b, dict) and b.get("type") == "text" for b in content or []):
-                return False  # start of the turn
+                break  # start of the turn
         elif e.get("type") == "assistant":
             for b in content or []:
-                if isinstance(b, dict) and b.get("type") == "tool_use" and "worklog.py" in json.dumps(b.get("input")):
-                    return True
-    return False
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    out.append((str(b.get("name")), json.dumps(b.get("input"), ensure_ascii=False)))
+    return out
+
+
+def ran_worklog(transcript):
+    """True when the current turn already called worklog.py."""
+    return any("worklog.py" in inp for _, inp in turn_tools(transcript) or [])
+
+
+# a tool call that only writes the ledger, or reads this hook's own note: it looks nothing up
+LEDGER_WRITE = re.compile(r"orch_state\.py\s+(?:request-(?:restate|close|add|link|reopen)|question-(?:add|close)|"
+                          r"bind-pending|local-task|allow-edit|roster-set)\b")
+
+
+def unread_answer(raw, transcript, session_id):
+    """The block reason when the message states facts about the product and its turn looked nothing up, else ''.
+
+    Facts: a message of 200 characters or more that holds a number of two or more digits or a code span.
+    A lookup is any tool call but a ledger write (orch_state.py request-*, question-*), a Poll and a
+    read of this hook's note. An answer taken from a plan or from memory says what was intended, not
+    what the code, the file or the database holds. Once per message, and only in the bound session."""
+    if len(raw) < 200 or not (re.search(r"\d{2,}", raw) or "`" in raw):
+        return ""
+    tools = turn_tools(transcript)
+    if tools is None or any(name != "Poll" and "/ask-hook/" not in inp and not LEDGER_WRITE.search(inp)
+                            for name, inp in tools):
+        return ""
+    try:
+        sys.path.insert(0, here)
+        import orch_state
+        with open(state, encoding="utf-8") as f:
+            if not orch_state.session_bound(state, json.load(f) or {}, session_id):
+                return ""
+        mark = os.path.join(os.path.dirname(state), "ask-hook", os.path.basename(state) + ".facts")
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        try:
+            with open(mark, encoding="utf-8") as f:
+                if f.read().strip() == digest:
+                    return ""
+        except OSError:
+            pass
+        os.makedirs(os.path.dirname(mark), exist_ok=True)
+        with open(mark, "w", encoding="utf-8") as f:
+            f.write(digest)
+        note = mark + ".txt"
+        with open(note, "w", encoding="utf-8") as f:
+            f.write(
+                "Your last message states facts about the product (numbers, sizes, limits, column types, what the "
+                "code does), and this turn read nothing: no code, no file, no database, no Task report.\n"
+                "A plan and your memory say what was intended. They do not say what the product holds now.\n"
+                "For each fact the user will act on, look it up now: read the code on the branch that runs, "
+                "measure the real file, query the database, or send your own subagent to do it.\n"
+                "Then write at most 5 sentences: what you confirmed and where you read it, and what you must "
+                "correct. Say 'not checked' with the reason for a fact you could not look up, and call an "
+                "estimate an estimate. Do not repeat the rest of your message: the user already has it.\n")
+        return (f"Before this answer stands, read {note} with the Read tool and do what it says. The user already "
+                "has your last message: do not repeat it, write only what you confirmed and what you correct.")
+    except Exception:
+        return ""
 
 
 def said(prompt):
@@ -342,8 +407,10 @@ elif event == "Stop":
     # recorded first: a question asked in a turn that a Stop hook continued reaches the user as well
     if d.get("stop_hook_active"):
         sys.exit(0)
-    if not asked:  # nothing for the user to answer: the turn may end only while a Dispatch is waited for
-        reason = wait_missing(d.get("background_tasks"), d.get("session_id"))
+    if not asked:  # nothing for the user to answer: the facts must be looked up, and a Dispatch waited for
+        reason = (unread_answer(str(d.get("last_assistant_message") or ""), str(d.get("transcript_path") or ""),
+                                d.get("session_id"))
+                  or wait_missing(d.get("background_tasks"), d.get("session_id")))
         if reason:
             print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))
         sys.exit(0)
@@ -372,6 +439,8 @@ elif event == "Stop":
         f"(python3 '{here}/worklog.py' show <task id> --state '{state}', or git show <commit>) and tell the user "
         "what you found in place of the question. Else confirm that the feature still exists where a user can reach "
         "it (GitNexus or Serena, else git log and grep), then ask again and say in one sentence what you checked.\n"
+        "Your question rests on facts. Look up each number and each statement about the code in your last message "
+        "that you did not read or measure in this turn, and call an estimate an estimate: the user decides on them.\n"
         "The user already has your last message on screen. Do not repeat any of it: your next message is only the "
         "finding, or only the question with what you checked, in at most 3 sentences.\n")
     # Claude Code shows the reason of a Stop hook to the user, so the reason is one line and the detail is a file
