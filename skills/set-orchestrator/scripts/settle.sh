@@ -104,6 +104,16 @@ TERM_H="$(field terminal)"; BASE="$(field base_title)"
 [ -n "$PANE" ] || PANE="$(python3 "$ST" field "$STATE" pane_path 2>/dev/null || true)"
 [ -n "$CHECKLIST" ] || CHECKLIST="$PANE/.orca/tasks/$TASK/checklist.json"
 
+# A value can be larger than one command line may carry (a working tree with thousands of files):
+# every step gets such a value as a file, never as an argument.
+VAL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/orch-settle.XXXXXX")" || die "cannot make a temporary directory"
+trap 'rm -rf "$VAL_DIR"' EXIT
+val() { printf '%s' "$2" > "$VAL_DIR/$1" && printf '%s' "$VAL_DIR/$1"; }
+RD='def rd(p):
+    with open(p, encoding="utf-8") as f:
+        return f.read()
+'
+
 args=(--checklist "$CHECKLIST" --protected-diff --cwd "$PANE")
 [ "$ACCEPT" = 1 ] && args+=(--rerun-acceptance)
 [ "$REPORT_REQ" = 1 ] && [ -n "$REPORT" ] && args+=(--require-report "$REPORT")
@@ -128,28 +138,28 @@ fi
 SCOPE_JSON='null'
 if [ "$RC" = 0 ]; then
   if SCOPE_JSON="$(python3 "$HERE/scope-check.py" --task "$TASK" --state "$STATE" --json 2>/dev/null)" && [ -n "$SCOPE_JSON" ]; then
-    N_OUT="$(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1]).get("outside") or []))' "$SCOPE_JSON" 2>/dev/null || echo 0)"
+    N_OUT="$(printf '%s' "$SCOPE_JSON" | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("outside") or []))')" || N_OUT=unknown
     if [ "$N_OUT" != 0 ] && [ -z "$SCOPE_OK" ]; then
-      OUT="$(python3 -c 'import json,sys
-v = json.loads(sys.argv[1].strip().splitlines()[-1]); s = json.loads(sys.argv[2])
+      OUT="$(python3 -c "$RD"'import json,sys
+v = json.loads(rd(sys.argv[1]).strip().splitlines()[-1]); s = json.loads(rd(sys.argv[2]))
 files = ", ".join(f["path"] for f in s["outside"][:10])
 n = len(s["outside"])  # no quotes inside the f-string: Python before 3.12 cannot read them
 v["ok"] = False
 v.setdefault("errors", []).append(f"scope: {n} file(s) outside Ownership: {files}. Judge each one; revert it, or rerun settle.sh with --accept-scope \"<reason>\"")
-print(json.dumps(v))' "$OUT" "$SCOPE_JSON")"
+print(json.dumps(v))' "$(val out "$OUT")" "$(val scope "$SCOPE_JSON")")"
       RC=2
       echo "settle.sh: FAIL - $N_OUT file(s) outside the Task's Ownership; judge each, then revert it or rerun with --accept-scope \"<reason>\"" >&2
     fi
     # files a person must look at even when every check passed: a warning in the verify output
-    CRIT_OUT="$(python3 -c 'import json,sys
-lines = sys.argv[1].strip().splitlines()
+    CRIT_OUT="$(python3 -c "$RD"'import json,sys
+lines = rd(sys.argv[1]).strip().splitlines()
 v = json.loads(lines[-1]) if lines else {}
-crit = json.loads(sys.argv[2]).get("critical") or []
+crit = json.loads(rd(sys.argv[2])).get("critical") or []
 if crit:
     files = ", ".join(c["path"] + (" (" + str(c.get("commit"))[:12] + ")" if c.get("commit") else "") for c in crit[:20])
     v.setdefault("warnings", []).append(f"human review: {len(crit)} file(s) change the schema, the data, the deploy, the "
                                         f"infrastructure or CI: {files}. A person looks at each one before you report the Task done")
-    print(json.dumps(v))' "$OUT" "$SCOPE_JSON" 2>/dev/null || true)"
+    print(json.dumps(v))' "$(val out "$OUT")" "$(val scope "$SCOPE_JSON")" 2>/dev/null || true)"
     [ -z "$CRIT_OUT" ] || OUT="$CRIT_OUT"
   else
     SCOPE_JSON='null'
@@ -199,9 +209,10 @@ PY
 # No JSON at all means the step died, so nothing about the report was read: fail closed.
 if [ -z "$OPEN_JSON" ]; then
   OPEN_JSON='{"notDone": [], "questions": [], "summaryFlags": [], "scanError": ""}'
-  OUT="$(python3 - "$OUT" "${REPORT:-the report}" <<'PY'
+  OUT="$(python3 - "$(val out "$OUT")" "${REPORT:-the report}" <<'PY'
 import json, sys
-v = json.loads(sys.argv[1].strip().splitlines()[-1]) if sys.argv[1].strip() else {}
+out = open(sys.argv[1], encoding="utf-8").read()
+v = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
 v["ok"] = False
 v.setdefault("errors", []).append(
     "the report's open items and prose could not be read at all (%s): the step that reads them "
@@ -214,14 +225,15 @@ PY
 fi
 N_OPEN="$(printf '%s' "$OPEN_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d["notDone"])+len(d["questions"]))')"
 if [ "$RC" = 0 ] && [ "${N_OPEN:-0}" != 0 ] && [ -z "$PARTIAL_OK" ] && [ -z "$FOLLOW_UP" ]; then
-  OUT="$(python3 -c 'import json,sys
-v = json.loads(sys.argv[1].strip().splitlines()[-1]) if sys.argv[1].strip() else {}
-o = json.loads(sys.argv[2]); items = o["notDone"] + o["questions"]
+  OUT="$(python3 -c "$RD"'import json,sys
+out = rd(sys.argv[1])
+v = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
+o = json.loads(rd(sys.argv[2])); items = o["notDone"] + o["questions"]
 v["ok"] = False
 v.setdefault("errors", []).append(
     f"worker left {len(items)} item(s) not done or open: " + "; ".join(items[:5]) +
     ". Tell the user, then rerun settle.sh with --accept-partial \"<reason>\" or --follow-up <task id>")
-print(json.dumps(v, ensure_ascii=False))' "$OUT" "$OPEN_JSON")"
+print(json.dumps(v, ensure_ascii=False))' "$(val out "$OUT")" "$(val open "$OPEN_JSON")")"
   RC=2
   echo "settle.sh: FAIL - the worker left $N_OPEN item(s) not done or open; read them in ${REPORT:-the report}" >&2
 fi
@@ -229,10 +241,11 @@ fi
 # a gap the worker wrote only in prose: the summary or a step's notes say a part was left out
 N_FLAG="$(printf '%s' "$OPEN_JSON" | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("summaryFlags") or []))')"
 if [ "$RC" = 0 ] && [ "${N_FLAG:-0}" != 0 ] && [ -z "$PARTIAL_OK" ] && [ -z "$FOLLOW_UP" ]; then
-  OUT="$(python3 - "$OUT" "$OPEN_JSON" <<'PY'
+  OUT="$(python3 - "$(val out "$OUT")" "$(val open "$OPEN_JSON")" <<'PY'
 import json, sys
-v = json.loads(sys.argv[1].strip().splitlines()[-1]) if sys.argv[1].strip() else {}
-flags = json.loads(sys.argv[2])["summaryFlags"]
+out = open(sys.argv[1], encoding="utf-8").read()
+v = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
+flags = json.loads(open(sys.argv[2], encoding="utf-8").read())["summaryFlags"]
 shown = "; ".join("%s: '%s'" % (f["where"], f["sentence"]) for f in flags[:3])
 v["ok"] = False
 v.setdefault("errors", []).append(
@@ -248,9 +261,10 @@ fi
 # the prose scan failing silently would be a way around the gate: say so instead
 SCAN_ERR="$(printf '%s' "$OPEN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("scanError") or "")')"
 if [ -n "$SCAN_ERR" ]; then
-  OUT="$(python3 - "$OUT" "$SCAN_ERR" <<'PY'
+  OUT="$(python3 - "$(val out "$OUT")" "$SCAN_ERR" <<'PY'
 import json, sys
-v = json.loads(sys.argv[1].strip().splitlines()[-1]) if sys.argv[1].strip() else {}
+out = open(sys.argv[1], encoding="utf-8").read()
+v = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
 v.setdefault("warnings", []).append(
     "the report's summary and notes were NOT scanned for left-out work (%s): read them yourself" % sys.argv[2])
 print(json.dumps(v, ensure_ascii=False))
@@ -261,11 +275,12 @@ fi
 
 # an implement Task's acceptance runs three times per Task, so a slow command is a warning, never a failure
 T_TITLE="$(field task_title)"; [ -n "$T_TITLE" ] || T_TITLE="$(field title)"
-SLOW_OUT="$(ORCH_HERE="$HERE" python3 - "$OUT" "$T_TITLE" "${ORCH_SLOW_ACCEPTANCE_SEC:-}" <<'PY'
+SLOW_OUT="$(ORCH_HERE="$HERE" python3 - "$(val out "$OUT")" "$T_TITLE" "${ORCH_SLOW_ACCEPTANCE_SEC:-}" <<'PY'
 import json, os, sys
 sys.path.insert(0, os.environ["ORCH_HERE"])
 import orch_state
-v = json.loads(sys.argv[1].strip().splitlines()[-1]) if sys.argv[1].strip() else {}
+out = open(sys.argv[1], encoding="utf-8").read()
+v = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
 try:
     limit = float(sys.argv[3] or orch_state.SLOW_ACCEPTANCE_SEC)
 except ValueError:  # a limit that is not a number falls back, and never costs the verify output
@@ -290,9 +305,10 @@ PY
 [ -z "$SLOW_OUT" ] || OUT="$SLOW_OUT"   # a step that printed nothing must not lose the verify output
 
 STATUS="settled"; [ "$RC" = 0 ] || STATUS="verify_failed"
-ORCH_HERE="$HERE" python3 - "$STATE" "$TASK" "$STATUS" "$OUT" "$GATE_JSON" "$SCOPE_JSON" "$SCOPE_OK" "$OPEN_JSON" "$PARTIAL_OK" "$FOLLOW_UP" <<'PY' || echo "settle.sh: WARNING could not update state" >&2
+ORCH_HERE="$HERE" python3 - "$STATE" "$TASK" "$STATUS" "$(val out "$OUT")" "$(val gate "$GATE_JSON")" "$(val scope "$SCOPE_JSON")" "$SCOPE_OK" "$(val open "$OPEN_JSON")" "$PARTIAL_OK" "$FOLLOW_UP" <<'PY' || echo "settle.sh: WARNING could not update state" >&2
 import json, sys, time, os
 state, task, status, out, gate, scope, scope_ok, open_items, partial_ok, follow_up = sys.argv[1:11]
+out, gate, scope, open_items = (open(p, encoding="utf-8").read() for p in (out, gate, scope, open_items))
 try:
     v = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
 except Exception:

@@ -322,6 +322,27 @@ class TestNoCommitScope(ProseBase):
         self.assertEqual(e["verify"]["critical"], ["migrations/0001_add.py"])
         self.assertEqual(sorted(e["verify"]["scope_outside"]), ["migrations/0001_add.py", "src/other.py"])
 
+    def test_a_working_tree_with_thousands_of_files_still_settles_and_records_the_state(self):
+        task = self.ok(self.to("term_w1", "--no-commit"))["taskId"]
+        self.set_fields(task, started=OLD)
+        junk = os.path.join(self.repo, "junk")
+        os.makedirs(junk)
+        count = 9000  # the list of these paths is over 1 MB, more than one command line can carry
+        for i in range(count):
+            open(os.path.join(junk, "%05d-%s.txt" % (i, "x" * 120)), "w").close()
+        self.mark_all(task)
+        s = self.settle_task(task)
+        self.assertEqual(s.returncode, 2, s.stdout[-500:] + s.stderr[-500:])
+        self.assertNotIn("could not update state", s.stderr)
+        v = json.loads(s.stdout.strip().splitlines()[-1])
+        self.assertTrue([x for x in v["errors"] if x.startswith("scope: %d file(s)" % count)], v["errors"])
+        s = self.settle_task(task, "--accept-scope", "the files were in the tree before the Task")
+        self.assertEqual(s.returncode, 0, s.stdout[-500:] + s.stderr[-500:])
+        self.assertNotIn("could not update state", s.stderr)
+        e = next(d for d in self.entries() if d["task_id"] == task)
+        self.assertEqual(e["status"], "settled")
+        self.assertEqual(len(e["verify"]["scope_outside"]), count)
+
 
 # ---- verify and plan routing, and the verify brief ----------------------------------------------
 class TestVerifyAndPlanRouting(ProseBase):
