@@ -20,6 +20,7 @@ Run `bash scripts/on.sh [--from <handle>] [--objective "<text>"] [--skills <fami
    - `orchestrator-ask-hook.sh`: nothing searches the work log before you ask the user, nothing fills the request ledger, and nothing stops a turn that ends while a Dispatch is open and no wait runs. Add each request yourself with `orch_state.py request-add <state> --text "<the user's words>" [--image]`.
    - `orchestrator-precompact-hook.sh`: a compaction summary may drop the user's decisions.
    - `orchestrator-guard-hook.sh`: nothing stops you from editing product code or from running `check --wait` in the foreground, where it dies at the 10-minute tool limit.
+   Do not edit the settings file unless the user asks.
 
 When a `worker_done` body says a skill is not installed, tell the user and suggest `--skills`.
 

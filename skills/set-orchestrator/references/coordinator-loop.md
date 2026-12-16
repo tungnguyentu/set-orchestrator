@@ -46,6 +46,7 @@ A spec is self-contained: Target, Change, the user's words as the goal, In scope
 - For a request with an image, name the exact tab and control the screenshot shows. Never guess a tab name from the words alone.
 - `--change` carries what the brief does not: the retry reason, a domain skill ("also load `<skill>` first"), or the performance line.
 - Title a Task that only writes documentation `docs-<title>`.
+- When the user asked for no commit, pass `--no-commit`.
 
 Done-when items are observable: a file path, a command, or a UI check you can rerun.
 
@@ -155,6 +156,7 @@ One message, after `orch_state.py report <state>`:
 - The regression line. Until the project has a `verify-<app>` skill, say that the feature rerun did not happen.
 - For each request still open or partial, what is missing.
 - Every open question, asked again in full. Time does not close a question.
+- The questions forwarded to the user and their answers.
 - The part that waits on the user, shaped like `/pstack:ketchup`: your pick, what it changes, the evidence and the risk. The user decides from the report alone.
 - For each retry and each model switch: the worker, the model and why.
 

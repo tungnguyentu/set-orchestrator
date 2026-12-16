@@ -5,7 +5,7 @@ description: Make the current Claude session the standing orchestrator for the a
 
 # Set orchestrator
 
-This session becomes a durable coordinator: bind a Run, list same-pane agents, write the state file, delegate everything, code nothing. Write Task specs and reports in the user's language. Orca docs: `ORCA skills get orchestration` (and `--reference references/<name>.md`).
+This session becomes a durable coordinator: bind a Run, list same-pane agents, write the state file, delegate everything, code nothing. Write Task specs and reports in the user's language. This file is English only. Orca docs: `ORCA skills get orchestration` (and `--reference references/<name>.md`).
 
 ## 0. Orca CLI and state
 
@@ -29,7 +29,8 @@ Without the resume hook (`on.sh` lists it in `hooks_missing`), run `status` afte
 - Old features still work. An implement Task's acceptance holds the new test and the touched modules' tests, under about a minute. The full suite runs once, in `verify-regression-<run>`, the last Task of a Run. A change to shared code adds a Done-when item per caller.
 - No `verify-<app>` skill: dispatch `verification-skill-<app>` first, unasked, before any Task that changes what a user sees. Never only report it.
 - A mistake comes back a second time: stop repeating it in briefs. Dispatch a Task that makes it impossible or machine-caught.
-- Answer about the product from the product. Before you state a size, a limit, a count, a column type or what the code does, look it up in that turn: the code on the branch that runs, the real file, the database. A plan says what was intended, not what is. Say "not checked" or "estimate" for the rest, and never put a decision to the user on an estimate you could measure.- Not every Task needs a worker. Read-only side work and a small operation that changes no product file may go to your own subagent (`coordinator-loop.md`, "Own subagent or a worker").
+- Answer about the product from the product. Before you state a size, a limit, a count, a column type or what the code does, look it up in that turn: the code on the branch that runs, the real file, the database. A plan says what was intended, not what is. Say "not checked" or "estimate" for the rest, and never put a decision to the user on an estimate you could measure.
+- Not every Task needs a worker. Read-only side work and a small operation that changes no product file may go to your own subagent (`coordinator-loop.md`, "Own subagent or a worker").
 - Never send to a busy terminal or to a user's live work without permission. Open a terminal only when the user asks, or when `on` fills a role after their yes. Tell them which `--open <agent>@<model>` would fit. Never `ORCA orchestration reset`.
 
 ## Subcommands
