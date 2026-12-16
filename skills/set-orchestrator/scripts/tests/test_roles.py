@@ -33,19 +33,22 @@ class TestRolePlan(unittest.TestCase):
 
     def test_decision_table(self):
         cases = [
-            ("empty pane", [], (None, None, [], "codex,agy,claude")),
-            ("one claude", [row(1, "claude")], (None, None, ["term_1"], "codex,agy")),
-            ("one codex", [row(1, "codex")], ("term_1", None, [], "agy,claude")),
-            ("codex and claude", [row(1, "codex"), row(2, "claude")], ("term_1", None, ["term_2"], "agy")),
-            ("codex, claude, antigravity", [row(1, "codex"), row(2, "claude"), row(3, "antigravity")],
+            ("empty pane", [], (None, None, [], "codex,claude:2")),
+            ("one claude builds, a second one is opened to check", [row(1, "claude")],
+             (None, None, ["term_1"], "codex,claude")),
+            ("one codex", [row(1, "codex")], ("term_1", None, [], "claude:2")),
+            ("codex and claude", [row(1, "codex"), row(2, "claude")], ("term_1", None, ["term_2"], "claude")),
+            ("codex and two claude: the last claude checks", [row(1, "codex"), row(2, "claude"), row(3, "claude")],
              ("term_1", "term_3", ["term_2"], "")),
-            ("two codex", [row(1, "codex"), row(2, "codex")], ("term_1", None, ["term_2"], "agy")),
-            ("codex, claude, opencode", [row(1, "opencode"), row(2, "codex"), row(3, "claude")],
-             ("term_2", "term_1", ["term_3"], "")),
+            ("antigravity builds", [row(1, "codex"), row(2, "claude"), row(3, "antigravity")],
+             ("term_1", None, ["term_2", "term_3"], "claude")),
+            ("two codex", [row(1, "codex"), row(2, "codex")], ("term_1", None, ["term_2"], "claude")),
+            ("opencode builds", [row(1, "opencode"), row(2, "codex"), row(3, "claude"), row(4, "claude")],
+             ("term_2", "term_4", ["term_1", "term_3"], "")),
             ("three claude", [row(1, "claude"), row(2, "claude"), row(3, "claude")],
              (None, "term_3", ["term_1", "term_2"], "codex")),
             ("two codex and claude", [row(1, "codex"), row(2, "codex"), row(3, "claude")],
-             ("term_1", None, ["term_2", "term_3"], "agy")),
+             ("term_1", None, ["term_2", "term_3"], "claude")),
         ]
         for name, rows, want in cases:
             with self.subTest(name):
@@ -63,10 +66,10 @@ class TestRolePlan(unittest.TestCase):
             self.assertEqual(locked and locked["handle"], p["planner"] and p["planner"]["handle"], rows)
 
     def test_full_pane_opens_nothing_and_marks_the_evaluator_once(self):
-        rows = [row(1, "codex"), row(2, "antigravity"), row(3, "claude")]
+        rows = [row(1, "codex"), row(2, "claude"), row(3, "claude"), row(4, "opencode")]
         p = self.plan(rows)
-        self.assertEqual((p["missing"], p["open"], p["set_evaluator"]), ([], [], "term_2"))
-        marked = {"roster": [{"handle": "term_2", "role": "evaluator"}]}
+        self.assertEqual((p["missing"], p["open"], p["set_evaluator"]), ([], [], "term_3"))
+        marked = {"roster": [{"handle": "term_3", "role": "evaluator"}]}
         self.assertIsNone(self.plan(rows, marked)["set_evaluator"])
 
     def test_the_marked_evaluator_is_kept(self):
@@ -77,7 +80,7 @@ class TestRolePlan(unittest.TestCase):
     def test_other_panes_self_and_plain_shells_are_not_workers(self):
         rows = [row(1, "codex", samePane=False), row(2, "claude", self=True), row(3, ""),
                 row(4, "claude", connected=False)]
-        self.assertEqual(summary(self.plan(rows)), (None, None, [], "codex,agy,claude"))
+        self.assertEqual(summary(self.plan(rows)), (None, None, [], "codex,claude:2"))
 
     def test_a_busy_worker_still_fills_its_role(self):
         self.assertEqual(self.plan([row(1, "codex", busy=True, eligible=False), row(2, "claude")])["missing"],
@@ -85,8 +88,8 @@ class TestRolePlan(unittest.TestCase):
 
     def test_need_command_lists_only_agents_without_a_saved_command(self):
         p = self.plan([], launch={"commands": {"codex": {"command": "codex --yolo"}}})
-        self.assertEqual(p["need_command"], ["agy", "claude"])
-        p = self.plan([], launch={"commands": {"codex": {"command": ""}, "claude": {"command": "x"}, "agy": {"command": "agy"}}})
+        self.assertEqual(p["need_command"], ["claude"])
+        p = self.plan([], launch={"commands": {"codex": {"command": ""}, "claude": {"command": "x"}}})
         self.assertEqual(p["need_command"], [])
 
     def test_the_user_picks_the_agent_of_each_role(self):
@@ -106,9 +109,9 @@ class TestRolePlan(unittest.TestCase):
         self.assertEqual(summary(p), ("term_1", "term_2", ["term_3"], ""))
 
     def test_a_marked_planner_is_kept(self):
-        rows = [row(1, "codex"), row(2, "antigravity"), row(3, "claude")]
+        rows = [row(1, "codex"), row(2, "claude"), row(3, "claude"), row(4, "claude")]
         p = self.plan(rows, {"roster": [{"handle": "term_3", "role": "planner"}]})
-        self.assertEqual(summary(p), ("term_3", "term_2", ["term_1"], ""))
+        self.assertEqual(summary(p), ("term_3", "term_4", ["term_1", "term_2"], ""))
         self.assertIsNone(p["set_planner"])
 
 
@@ -131,7 +134,7 @@ class TestLaunchCommands(unittest.TestCase):
         self.assertEqual(self.run_roles("launch-set", "claude", "default").stdout.strip(), "default")
         self.assertEqual(self.run_roles("launch-get", "claude").stdout.strip(), "")
         p = json.loads(self.run_roles("plan", "--roster", "-", inp="[]").stdout)
-        self.assertEqual((p["open_spec"], p["need_command"]), ("codex,agy,claude", ["agy"]))
+        self.assertEqual((p["open_spec"], p["need_command"]), ("codex,claude:2", []))
         self.assertEqual(self.run_roles("launch-set", "vim", "vim").returncode, 2)
 
     def test_role_set_is_remembered(self):
@@ -152,7 +155,7 @@ class TestLaunchCommands(unittest.TestCase):
     def test_plan_reads_the_pane_roster_output(self):
         doc = {"pane": "/p", "terminals": [row(1, "codex"), row(2, "claude"), row(9, "claude", samePane=False)]}
         p = json.loads(self.run_roles("plan", "--roster", "-", inp=json.dumps(doc)).stdout)
-        self.assertEqual((p["missing"], p["open_spec"]), (["evaluator"], "agy"))
+        self.assertEqual((p["missing"], p["open_spec"]), (["evaluator"], "claude"))
 
     def test_open_agents_uses_the_saved_command_and_keeps_the_model_flags(self):
         self.run_roles("launch-set", "codex", "codex --yolo")

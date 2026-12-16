@@ -63,7 +63,7 @@ class OnBase(unittest.TestCase):
         os.chmod(self.orca, os.stat(self.orca).st_mode | stat.S_IEXEC)
         self.log = os.path.join(self.tmp, "orca.log")
         self.terms = os.path.join(self.tmp, "terminals.json")
-        self.roster(["claude", "codex", "antigravity"])
+        self.roster(["claude", "codex", "claude"])
         self.env = dict(os.environ, CLAUDE_CONFIG_DIR=self.cfg, FAKE_ORCA_LOG=self.log,
                         FAKE_TERMINALS=self.terms, ORCH_LAUNCH_FILE=os.path.join(self.tmp, "launch.json"),
                         ORCH_LOCK_DIR=os.path.join(self.tmp, "locks"), HOME=self.tmp)
@@ -111,7 +111,7 @@ class TestOnScript(OnBase):
         self.assertEqual(sorted(r["handle"] for r in out["roster"] if not r["self"]),
                          ["term_w1", "term_w2", "term_w3"])
         self.assertEqual(out["roles"]["planner"]["agent"], "codex")
-        self.assertEqual(out["roles"]["evaluator"]["agent"], "antigravity")
+        self.assertEqual(out["roles"]["evaluator"]["agent"], "claude")
         self.assertEqual([g["agent"] for g in out["roles"]["generators"]], ["claude"])
         self.assertEqual(out["roles"]["missing"], [])
         self.assertTrue(out["worker_contract"]["ok"])
@@ -171,7 +171,7 @@ class TestOnScript(OnBase):
         self.roster(["claude"])
         out = self.ok()
         self.assertEqual(sorted(out["roles"]["missing"]), ["evaluator", "planner"])
-        self.assertEqual(sorted(out["roles"]["need_command"]), ["agy", "codex"])
+        self.assertEqual(sorted(out["roles"]["need_command"]), ["claude", "codex"])
         self.assertTrue(any("launch-set" in n for n in out["next"]))
         self.assertTrue(any("open-agents.sh" in n and "wait for one yes" in n for n in out["next"]))
 

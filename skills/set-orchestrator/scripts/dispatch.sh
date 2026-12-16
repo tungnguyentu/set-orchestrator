@@ -110,10 +110,7 @@
 # to one. The planner (orch_state.py planner: the first Codex worker that is not the evaluator) takes only Tasks whose
 # title starts with "plan-", as long as another worker that is not the evaluator can build. While the Run has a
 # planner, a plan- Task goes to it.
-# A verify- Task whose --deps name a Task this terminal did is also a role mismatch. So is one whose --deps name a
-# Task that ran on this worker's known model and effort (sonnet = claude-sonnet-4-5; orch_state.py
-# verify-model-check), but only while another roster worker (not the planner, not a terminal of the deps) runs
-# another known model or effort; with none it goes through with a WARNING. Never for a worker with role evaluator.
+# A verify- Task whose --deps name a Task this terminal did is also a role mismatch.
 # --role-override "<reason>" lets a mismatch through and stores role_override. No evaluator and no planner: no check.
 # 10 path overlap (nothing created): the Ownership meets the Ownership or Protected paths of an open Task of
 # another terminal, or the Protected paths meet its Ownership (orch_state.py overlap). Chain it with --deps,
@@ -431,8 +428,7 @@ elif [ "$W_ROLE" != evaluator ] && [ "$IS_VERIFY" = 1 ] && [ -n "$EVALUATORS" ];
 elif [ "$IS_PLAN" = 1 ] && [ -n "$PLANNER" ] && [ "$P_HANDLE" != "$TO" ]; then
   ROLE_MSG="'$TITLE' is a plan Task and the Run's planner is $P_TITLE ($P_HANDLE), not $AGENT_TITLE; send it to the planner"
 fi
-# a verify Task never goes back to the worker that did the work it checks (its --deps), nor to a worker
-# on the same model and effort, which shares that work's blind spots, while another worker could take it
+# a verify Task never goes back to the worker that did the work it checks (its --deps)
 if [ -z "$ROLE_MSG" ] && [ "$IS_VERIFY" = 1 ] && [ -n "$DEPS" ]; then
   for dep in $(python3 -c 'import json,sys
 try: print(" ".join(str(x) for x in json.loads(sys.argv[1])))
@@ -441,11 +437,6 @@ except Exception: pass' "$DEPS"); do
       ROLE_MSG="'$TITLE' checks $dep, which worker $AGENT_TITLE did itself; send it to another worker"; break
     fi
   done
-  if [ -z "$ROLE_MSG" ]; then
-    SAME_MODEL="$(python3 "$ST" verify-model-check "$STATE" "$TO" --deps "$DEPS" 2>&1)"
-    if [ $? = 2 ]; then ROLE_MSG="'$TITLE' $SAME_MODEL"
-    elif [ -n "$SAME_MODEL" ]; then echo "dispatch.sh: WARNING '$TITLE' $SAME_MODEL" >&2; fi
-  fi
 fi
 if [ -z "$ROLE_MSG" ]; then
   ROLE_OVERRIDE=""

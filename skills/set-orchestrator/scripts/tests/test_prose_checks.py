@@ -351,17 +351,6 @@ class TestVerifyAndPlanRouting(ProseBase):
         self.set_fields(task, status="settled")
         return task
 
-    def test_verify_on_the_model_and_effort_of_its_dependency_is_refused(self):
-        dep = self.settled_dep()
-        r = self.to("term_w2", "--title", "verify-fix app", "--deps", json.dumps([dep]))
-        self.assertEqual(r.returncode, 9, r.stderr)
-        for want in (dep, "sonnet", "medium", "--role-override"):
-            self.assertIn(want, r.stderr)
-        self.assertEqual(len(self.entries()), 1)
-        self.ok(self.to("term_w2", "--title", "verify-fix app", "--deps", json.dumps([dep]),
-                        "--role-override", "the only idle worker"))
-        self.assertEqual(self.entries()[-1]["role_override"], "the only idle worker")
-
     def test_verify_on_another_model_goes_through(self):
         dep = self.settled_dep()
         self.ok(self.to("term_w3", "--title", "verify-fix app", "--deps", json.dumps([dep])))
@@ -397,32 +386,12 @@ class TestVerifyOnTheBuildersModel(ProseBase):
     def verify(self, handle, deps, title="verify-fix app"):
         return self.to(handle, "--title", title, "--ownership", "reports/v.md", "--deps", json.dumps(deps))
 
-    def test_deps_on_every_model_leave_a_worker_and_a_warning(self):
-        a = self.settled("term_w1")
-        b = self.settled("term_w3", "--title", "add b", "--ownership", "src/b.py")
-        r = self.verify("term_w2", [a, b], "verify-regression-run1")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        warning = [ln for ln in r.stderr.splitlines() if "WARNING" in ln]
-        self.assertTrue(warning, r.stderr)
-        for want in (a, "sonnet", "medium"):
-            self.assertIn(want, warning[0])
-
     def test_the_evaluator_takes_a_verify_task_on_the_builders_model(self):
         st = rj(self.state)
         st["roster"][1]["role"] = "evaluator"
         wj(self.state, st)
         a = self.settled("term_w1")
         self.ok(self.verify("term_w2", [a]))
-
-    def test_another_name_of_the_same_model_counts_as_the_same_model(self):
-        st = rj(self.state)
-        st["roster"][1]["model"] = "claude-sonnet-4-5"
-        wj(self.state, st)
-        a = self.settled("term_w1")
-        r = self.verify("term_w2", [a])
-        self.assertEqual(r.returncode, 9, r.stderr)
-        for want in (a, "claude-3", "--role-override"):  # claude-3 runs another model: the worker to send it to
-            self.assertIn(want, r.stderr)
 
 
 class TestPathSpellings(ProseBase):

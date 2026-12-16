@@ -20,12 +20,13 @@ launch command the user wants for each agent type.
 The file is ${ORCH_LAUNCH_FILE:-$HOME/.config/set-orchestrator/launch.json}: per machine, outside
 every repository. It holds "commands" (launch-set) and "roles" (role-set).
 
-Rules. The roles have a default agent type: planner codex, evaluator agy (Antigravity, the user's
-Gemini), generator claude; the user changes one with role-set and the choice is remembered. A worker
-marked in the state file keeps its role. Else the planner is the first worker of the planner's agent
-type; the evaluator is the first other worker of the evaluator's agent type, else a worker that is
-neither Codex nor Claude, else the last Claude worker when two or more are free; every other worker
-is a generator, and a Run needs at least one. `planner`, `evaluator` and `generators` in the plan
+Rules. The roles have a default agent type: planner codex, evaluator claude, generator claude; the
+user changes one with role-set and the choice is remembered. The evaluator is its own worker: it
+checks every Task that changed code and never writes code. A worker marked in the state file keeps
+its role. Else the planner is the first worker of the planner's agent type; the evaluator is the
+first other worker of the evaluator's agent type, or the last one of them when the evaluator and the
+generator share a type (then two are needed: one checks, one builds); every other worker, OpenCode
+included, is a generator, and a Run needs at least one. `planner`, `evaluator` and `generators` in the plan
 are rows of the pane; set_planner and set_evaluator are the handles to mark with
 `orch_state.py roster-set <state> <handle> --role planner|evaluator`.
 """
@@ -35,7 +36,7 @@ import re
 import subprocess
 import sys
 
-OPEN_DEFAULT = {"planner": "codex", "evaluator": "agy", "generator": "claude"}
+OPEN_DEFAULT = {"planner": "codex", "evaluator": "claude", "generator": "claude"}
 AGENTS = ("claude", "codex", "grok", "agy", "pi", "opencode")
 
 
@@ -91,9 +92,10 @@ def plan(rows, state, launch):
     if evaluator is None:
         free = [w for w in workers if w is not planner]
         own = [w for w in free if is_type(w, agent_for["evaluator"])]
-        other = [w for w in free if not kind(w).startswith(("codex", "claude"))]
-        claude = [w for w in free if kind(w).startswith("claude")]
-        evaluator = own[0] if own else other[0] if other else claude[-1] if len(claude) > 1 else None
+        if agent_for["evaluator"] == agent_for["generator"]:  # one of them checks, so one more must be left to build
+            evaluator = own[-1] if len(own) > 1 else None
+        else:
+            evaluator = own[0] if own else None
         set_evaluator = evaluator["handle"] if evaluator else None
     generators = [w for w in workers if w is not planner and w is not evaluator]
     missing = [role for role, got in (("planner", planner), ("evaluator", evaluator), ("generator", generators))

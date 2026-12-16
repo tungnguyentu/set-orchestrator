@@ -57,7 +57,7 @@ A regression, or a report that does not say what it checked, is a verification i
 
 The pane's workers fill three roles. `on` gives them to open workers (`setup.md`, step 4).
 
-- Evaluator: the worker marked `role: evaluator`. It checks work and never writes it, so it takes every `verify-` Task and only those. A verify Task takes the tier of the evaluator's model, and verify Tasks wait in line for it. Use `--role-override "<reason>"` for one that cannot wait. Title the Task that creates or maintains the `verify-<app>` skill `verification-skill-<app>`, because it writes files and must go to a generator.
+- Evaluator: the worker marked `role: evaluator`, a Claude worker of its own by default. It checks work and never writes it, so it takes every `verify-` Task and only those. Every Task that changed code gets one (`settle.sh` prints the command). A verify Task takes the tier of the evaluator's model, and verify Tasks wait in line for it. Use `--role-override "<reason>"` for one that cannot wait. Title the Task that creates or maintains the `verify-<app>` skill `verification-skill-<app>`, because it writes files and must go to a generator.
 - Planner: the worker marked `role: planner`, a Codex worker by default. It writes every analysis and plan the user asks for: an analysis of the requirements ("phân tích đầu bài"), a plan, a design, a comparison of approaches, and the outcome of "Outcome before Tasks". This holds also when the user asks only for the analysis. The user decided this, so that a second model reads the request without your assumptions.
   - You may read the code and the work log to brief the planner and to check its file. You do not write the analysis yourself, and neither does your own subagent. A direct question that one lookup answers is still yours.
   - Dispatch a `plan-<title>` Task with the tier of the planner's model (`standard` when the roster names no stronger one). `Goal:` is the user's words. The spec holds what `worklog.py` and your own search found.
@@ -65,7 +65,7 @@ The pane's workers fill three roles. `on` gives them to open workers (`setup.md`
   - Read the file when the Task settles. Correct what contradicts the user's words or the work log. Show it to the user with the first wave, then split it.
   - With no planner, or for a request that fits one or two Tasks, write the outcome yourself.
   - The planner never verifies and never builds, because the user's Codex usage is limited. Use `--role-override "<reason>"` only when the user sends a Task to Codex by name. To reach the planner's tier, switch a Claude worker (`model-routing.md`) or pass `--tier-override`.
-- Generator: every other worker, including a second Codex worker. Implement Tasks go to them.
+- Generator: every other worker: the other Claude workers, an OpenCode worker, a second Codex worker. Implement Tasks go to any of them that has no open Dispatch.
 
 ## Outcome before Tasks
 

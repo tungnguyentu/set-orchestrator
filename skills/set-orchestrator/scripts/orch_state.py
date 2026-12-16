@@ -135,12 +135,6 @@
                                                  or a line or sentence of 40 characters or more of the worker
                                                  contract (PATH) or of a Method or Context cell of the
                                                  skill-families.md next to it
-  orch_state.py verify-model-check STATE HANDLE --deps JSON
-                                                 a verify Task for HANDLE whose deps ran on the worker's model
-                                                 and effort (sonnet = claude-sonnet-4-5): exit 2 with the reason
-                                                 while another roster worker (not the planner, not a terminal of
-                                                 the deps) runs another known model or effort; else a warning
-                                                 on stdout and exit 0. Never for the evaluator
   orch_state.py report STATE                     print the final-report data: one row per Task, first-attempt
                                                  passes per tier, overrides and accepted reasons (a brief sent
                                                  to a busy terminal included), the edits the user allowed, abandons,
@@ -888,38 +882,6 @@ def change_error(change, template=None):
         if s in low:
             return f"text of the worker contract or of skill-families.md ('{s[:60]}...')"
     return ""
-
-
-def verify_model_check(state, handle, deps):
-    """(refusal, warning) for a verify Task sent to HANDLE whose deps ran on the worker's own model and
-    effort, a worker that shares that work's blind spots. ("", "") when the models differ, a model is not
-    known, or HANDLE is the evaluator (the user chose that worker for the checks).
-
-    Refused only while another roster worker could take it on another known model and effort: not
-    HANDLE, not the planner, not a terminal of the deps, not on the model and effort of any dep. With
-    none, a warning: the check goes ahead on the same model."""
-    me = roster_entry(state, handle)
-    pair = lambda r: (model_family(r.get("model")), str(r.get("effort") or "").strip().lower())  # noqa: E731
-    if me.get("role") == "evaluator" or not pair(me)[0]:
-        return "", ""
-    rows = [(t, find_entry(state, t) or {}) for t in dep_ids(deps)]
-    same = [(t, d) for t, d in rows if pair(d) == pair(me)]
-    if not same:
-        return "", ""
-    planner_row, _ = planner(state)
-    busy = {handle, (planner_row or {}).get("handle")} | {d.get("terminal") for _, d in rows}
-    taken = {pair(d) for _, d in rows}
-    others = [r for r in roster_rows(state)
-              if r.get("handle") not in busy and pair(r)[0] and pair(r) not in taken]
-    t, d = same[0]
-    what = (f"checks {t}, which ran on model '{d.get('model')}' effort '{d.get('effort') or 'default'}', and "
-            f"{me.get('title') or handle} runs the same model and effort")
-    if others:
-        names = ", ".join(f"{r.get('title') or r.get('handle')} ({r.get('handle')}, {r.get('model')}"
-                          + (f" {r['effort']}" if r.get("effort") else "") + ")" for r in others)
-        return f"{what}; send it to a worker on another model or effort: {names}", ""
-    return "", (f"{what}, and no other roster worker runs another model or effort, so the check goes ahead on "
-                "the same one. For a second view next time, open a worker on another model with open-agents.sh")
 
 
 def roster_set(path, handle, model=None, effort=None, role=None):
@@ -2021,15 +1983,6 @@ def main(argv):
         if err:
             print(err, file=sys.stderr)
             return 2
-        return 0
-    if cmd == "verify-model-check":
-        deps = argv[argv.index("--deps") + 1] if "--deps" in argv[:-1] else ""
-        err, warning = verify_model_check(load(argv[2]), argv[3], deps)
-        if err:
-            print(err, file=sys.stderr)
-            return 2
-        if warning:
-            print(warning)
         return 0
     if cmd == "report":
         for line in report_lines(load(argv[2])):
