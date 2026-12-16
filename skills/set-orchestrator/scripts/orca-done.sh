@@ -15,10 +15,10 @@
 #                     the gate runs, and do NOT fail your gate. They fail the coordinator's settle.sh
 #                     until a person judged them, so the user hears about them. --summary also goes
 #                     into the report, as its own field doneSummary, and settle.sh reads it for
-#                     phrases that say a part was left out, so prose is no longer a way around the
-#                     gate. Every call that gives --summary writes doneSummary over, so a gap you
-#                     have since closed stops stopping the Task. Say it here as well, because this
-#                     line names exactly what is open.
+#                     phrases that say a part was left out. A hit is only a warning there, so
+#                     name every gap with --not-done: that is what stops the Task. Every call
+#                     that gives --summary writes doneSummary over, so a gap you have since
+#                     closed is no longer warned about.
 #                     This call is your whole statement: the report's notDone[] and questions[]
 #                     become exactly what this line names, and nothing when it names none. So after
 #                     you finish a part you reported open, run orca-done.sh again without it. An

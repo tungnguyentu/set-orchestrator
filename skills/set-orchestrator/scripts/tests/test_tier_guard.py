@@ -53,7 +53,7 @@ class TestEntryModel(TierBase):
 
     def test_any_worker_takes_a_build_task_whatever_its_model(self):
         for handle, model in (("term_w2", "opus"), ("term_w3", "fable")):
-            r = self.to(handle, "--task", "task_" + model, "--allow-overlap", "both Tasks only exist in this test")
+            r = self.to(handle, "--task", "task_" + model)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(rj(self.state)["dispatches"][-1]["model"], model)
 
@@ -231,16 +231,14 @@ class TestRoleGuard(TierBase):
     def test_brief_names_the_pstack_skills_of_a_verify_and_a_docs_task(self):
         self.assertEqual(self.to("term_w1", "--title", "verify-fix app", "--family", "pstack").returncode, 0)
         self.assertIn("Verify Task: /statechart", self.brief())
-        self.assertEqual(self.to("term_w2", "--title", "docs-readme", "--family", "pstack", "--task", "task_d",
-                                 "--allow-overlap", "both Tasks only exist in this test").returncode, 0)
+        self.assertEqual(self.to("term_w2", "--title", "docs-readme", "--family", "pstack", "--task", "task_d").returncode, 0)
 
     def test_build_task_and_other_family_get_no_kind_line(self):
         self.assertEqual(self.to("term_w2", "--family", "pstack").returncode, 0)
         line = self.brief().split("Method skills you may invoke:")[1]
         self.assertNotIn("Task: ", line)
         self.assertEqual(len(line.split()), 7, line)  # the build skills once, in one spelling
-        self.assertEqual(self.to("term_w1", "--family", "ak", "--task", "task_a",
-                                 "--allow-overlap", "both Tasks only exist in this test").returncode, 0)
+        self.assertEqual(self.to("term_w1", "--family", "ak", "--task", "task_a").returncode, 0)
 
     def test_a_marked_planner_replaces_the_codex_default(self):
         self.set_role("term_w2", "planner")
@@ -295,15 +293,26 @@ class TestDispatchRules(TierBase):
         self.assertIn("did itself", r.stderr)
         self.assertEqual(self.to("term_w2", "--title", "verify-fix app", "--deps", '["task_fake01"]').returncode, 0)
 
-    def test_overlapping_paths_are_refused_unless_a_reason_is_given(self):
-        self.assertEqual(self.to("term_w1").returncode, 0)  # owns src/app.py, protects tests/
-        r = self.to("term_w2")
-        self.assertEqual(r.returncode, 10, r.stderr)
-        self.assertIn("task_fake01 on claude-1: src/app.py / src/app.py", r.stderr)
-        self.assertEqual(len(rj(self.state)["dispatches"]), 1)
-        r = self.to("term_w2", "--allow-overlap", "same file, different function")
+    def test_overlapping_paths_are_a_warning_and_the_entry_records_them(self):
+        r = self.to("term_w1")  # owns src/app.py, protects tests/
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.last()["overlap_override"], "same file, different function")
+        self.assertNotIn("path overlap", r.stderr)
+        self.assertNotIn("overlap", self.last())
+        r = self.to("term_w2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("dispatch.sh: WARNING path overlap with open Tasks", r.stderr)
+        self.assertIn("task_fake01 on claude-1: src/app.py / src/app.py", r.stderr)
+        self.assertEqual(len(rj(self.state)["dispatches"]), 2)
+        self.assertEqual(self.last()["overlap"], "task_fake01 on claude-1: src/app.py / src/app.py")
+        self.assertNotIn("overlap_override", self.last())
+
+    def test_the_removed_overlap_flag_is_named_and_creates_nothing(self):
+        for value in ((), ("same file, different function",)):
+            with self.subTest(value=value):
+                r = self.to("term_w1", "--allow-overlap", *value)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(r.stderr.strip(), "dispatch.sh: --allow-overlap was removed in 1.0.59: drop the flag")
+        self.assertEqual(rj(self.state)["dispatches"], [])
 
     def test_overlap_rules(self):
         import orch_state

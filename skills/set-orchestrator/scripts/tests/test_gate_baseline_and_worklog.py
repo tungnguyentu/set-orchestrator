@@ -67,6 +67,24 @@ class TestProtectedBaseline(base.Repo):
         self.assertEqual(rc, 2)
         self.assertEqual([v["path"] for v in out["protectedViolations"]], ["tests/added.py"])
 
+    def test_python_byte_code_under_a_protected_path_is_not_a_violation(self):
+        h = self.init()
+        self.mark_all()
+        cache = "__py" + "cache__"
+        for d in (("tests", cache), ("tests", "unit", cache)):
+            os.makedirs(os.path.join(self.repo, *d))
+        wr(os.path.join(self.repo, "tests", cache, "test_app.cpython-312.pyc"), "x")
+        wr(os.path.join(self.repo, "tests", "unit", cache, "deep.cpython-312.pyc"), "x")
+        wr(os.path.join(self.repo, "tests", cache, "notes.txt"), "x")
+        wr(os.path.join(self.repo, "tests", "stray.pyc"), "x")
+        rc, out, err = self.verify("--expect-spec-hash", h)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out["protectedViolations"], [])
+        wr(os.path.join(self.repo, "tests", "added.py"), "x = 1\n")  # a real file next to them still fails
+        rc, out, _ = self.verify("--expect-spec-hash", h)
+        self.assertEqual(rc, 2)
+        self.assertEqual([v["path"] for v in out["protectedViolations"]], ["tests/added.py"])
+
     def test_worker_cannot_add_or_edit_the_baseline(self):
         h = self.init()  # clean tree: no baseline
         self.assertNotIn("protectedBaseline", self.load())
@@ -126,8 +144,7 @@ class TestContextHardCap(GuardBase):
 
     def test_the_cap_has_no_override(self):
         self.seed_n(6)
-        for extra in ((), ("--role-override", "same deploy routine"), ("--send-busy", "it may queue"),
-                      ("--allow-overlap", "same files")):
+        for extra in ((), ("--role-override", "same deploy routine"), ("--send-busy", "it may queue")):
             r = self.to("term_w1", *extra)
             self.assertEqual(r.returncode, 8, r.stderr)
             for want in ("hard cap 6", "fresh-worker.sh --terminal term_w1"):
@@ -415,23 +432,33 @@ class TestScopeCheck(GuardBase):
         self.assertIn("- src/other.py", text)
         self.assertNotIn("notes.txt", text)
 
-    def test_settle_fails_on_files_outside_ownership_until_accepted(self):
+    def test_settle_warns_about_files_outside_ownership_and_passes(self):
         task = self.start()
         wr(os.path.join(self.repo, "src", "app.py"), "a = 2\n")
         wr(os.path.join(self.repo, "src", "other.py"), "x = 1\n")
         self.git("add", "src/app.py", "src/other.py")
         self.git("commit", "-qm", "change")
         r = self.finish(task)
-        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        self.assertIn("outside Ownership: src/other.py", r.stdout)
-        e = next(d for d in rj(self.state)["dispatches"] if d["task_id"] == task)
-        self.assertEqual((e["status"], e["verify"]["scope_outside"]), ("verify_failed", ["src/other.py"]))
-        r = sh(["bash", os.path.join(SCRIPTS, "settle.sh"), "--from", "term_self", "--task", task, "--orca", self.orca,
-                "--no-report", "--accept-scope", "other.py is the helper the spec asked for"], self.repo, self.env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        v = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertIn("scope: 1 file(s) outside Ownership: src/other.py. Judge each one.", v["warnings"])
+        self.assertFalse([x for x in v.get("errors") or [] if "scope" in x], v)
+        self.assertIn("settle.sh: WARNING 1 file(s) outside the Task's Ownership", r.stderr)
         e = next(d for d in rj(self.state)["dispatches"] if d["task_id"] == task)
-        self.assertEqual((e["status"], e["verify"]["scope_accepted"]),
-                         ("settled", "other.py is the helper the spec asked for"))
+        self.assertEqual((e["status"], e["verify"]["scope_outside"]), ("settled", ["src/other.py"]))
+        self.assertNotIn("scope_accepted", e["verify"])
+        self.assertTrue([w for w in e["verify"]["warnings"] if w.startswith("scope: 1 file(s)")], e["verify"])
+
+    def test_settle_names_the_removed_scope_and_rename_flags_and_settles_nothing(self):
+        task = self.start()
+        for flag, value in (("--accept-scope", ("the helper",)), ("--accept-scope", ()), ("--rename-back", ())):
+            with self.subTest(flag=flag, value=value):
+                r = sh(["bash", os.path.join(SCRIPTS, "settle.sh"), "--from", "term_self", "--task", task,
+                        "--orca", self.orca, "--no-report", flag, *value], self.repo, self.env)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(r.stderr.strip(), f"settle.sh: {flag} was removed in 1.0.59: drop the flag")
+                e = next(d for d in rj(self.state)["dispatches"] if d["task_id"] == task)
+                self.assertNotEqual(e["status"], "settled")
 
     def test_files_a_person_must_look_at_are_listed(self):
         task = self.start()

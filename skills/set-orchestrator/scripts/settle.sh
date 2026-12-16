@@ -2,9 +2,8 @@
 # Coordinator gate after worker_done: verify one Task against the TRUSTED specHash in the state file.
 #
 # Usage:
-#   settle.sh --task <task id> [--from <self handle> | --state <state file>] [--rename-back]
+#   settle.sh --task <task id> [--from <self handle> | --state <state file>]
 #             [--allow-protected <path>]... [--no-acceptance] [--no-report] [--orca <exe>]
-#             [--accept-scope "<reason>"]
 #             [--accept-partial "<reason>"] [--follow-up <task id>]
 #
 # Reads dispatches[] entry <task id> from ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/<self>.json,
@@ -12,13 +11,17 @@
 # --protected-diff --rerun-acceptance --cwd <entry.pane> [--require-report <entry.report>],
 # then sets the entry's status to "settled" (gate passed) or "verify_failed", settled time and a verify summary
 # (errors, warnings, unverifiedItems). A missing spec_hash in the entry is a failure, never a skip.
-# --rename-back renames the worker tab back to entry.base_title (its roster title).
-# An entry of an older version may hold gate_hash or tier, and its state a top-level "gate" key: they are
-# ignored and left as they are. A flag that version 1.0.58 removed is exit 2 with one sentence that says to drop it.
+# The worker tab is always renamed back to entry.base_title (its roster title) when the entry has a
+# terminal and a base_title.
+# An entry of an older version may hold gate_hash, tier or verify.scope_accepted, and its state a top-level
+# "gate" key: they are ignored and left as they are. A flag that version 1.0.58 or 1.0.59 removed
+# (--allow-gate-change, --accept-scope, --rename-back) is exit 2 with one sentence that says to drop it.
+# Two checks stop a Task until a flag says you judged them: protected paths (--allow-protected) and the
+# worker's open items (--accept-partial, --follow-up). The scope check and the prose scan only warn.
 # Scope: after a passed gate it runs scope-check.py. Committed files outside the
-# Task's Ownership (for a Task dispatched with --no-commit, the pane's uncommitted files as well) fail the
-# Task (errors "scope: ...") until you judged each one and rerun with
-# --accept-scope "<reason>", which is stored as verify.scope_accepted. No data for the check: a warning.
+# Task's Ownership (for a Task dispatched with --no-commit, the pane's uncommitted files as well) are a
+# warning ("scope: N file(s) outside Ownership: ... Judge each one.") in the verify output and on stderr,
+# never a failure. They are stored as verify.scope_outside. No data for the check: a warning.
 # Files a person must look at even when every check passed (migrations, SQL, deploy, infrastructure, CI,
 # .env: scope-check.py's `critical`) become a "human review: ..." warning and verify.critical.
 # Orca executable: --orca, else orch_state.py orca-exe (the lookup every script shares).
@@ -30,10 +33,10 @@
 # --follow-up <task id> (the Task that does the rest). The follow-up must be a dispatch of this state
 # file, not this Task, that started at or after it and that can still deliver: a verify_failed,
 # abandoned or dispatch_failed Task is refused with exit 2, and so is an older one.
-# Prose counts too: the report's summary, its doneSummary (the worker's last orca-done.sh --summary) and
+# Prose is read too: the report's summary, its doneSummary (the worker's last orca-done.sh --summary) and
 # each step's notes are scanned for phrases that say a part was left out, in English and Vietnamese
 # (scripts/report_flags.py holds the list). A hit is stored as verify.summary_flags with the sentence that
-# matched and fails the Task with the same two ways out, so a worker cannot bury a gap in a summary line.
+# matched and is a warning in the verify output and on stderr, never a failure: read each sentence yourself.
 # A report that is there but cannot be read as an object is a warning that the prose was NOT scanned, and
 # a read step that dies outright fails the Task: an unreadable report is never a pass.
 # Acceptance duration: verify-checklist.py records durationSec per command. For a Task whose title is not
@@ -49,39 +52,37 @@
 # into each dep. Files the worker left uncommitted in its own Ownership count as changed. A Task whose files
 # cannot be listed ("scope not checked") counts as a code change, unless its title starts with plan-, verify- or docs-. After a Task that changed code this script prints "NEXT ... dispatch verify-..." with the
 # evaluator's name. Only "orch_state.py verify-waive ... --user-said" lifts it.
-# Exit: verify-checklist's exit code (0 pass, 2 fail); 2 also for bad input, for files outside Ownership,
-# and for a worker's open items.
+# Exit: verify-checklist's exit code (0 pass, 2 fail); 2 also for bad input and for a worker's open items.
 # Not done here: the performance checklist and skill use
 # (SKILL.md loop step 5) and the reuse/retain/release accounting (step 6).
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ST="$HERE/orch_state.py"
-TASK=""; SELF="${ORCA_TERMINAL_HANDLE:-${ORCA_AGENT_SESSION_ID:+orca_session_id:$ORCA_AGENT_SESSION_ID}}"; STATE=""; RENAME=0; ACCEPT=1; REPORT_REQ=1; ORCA=""
-ALLOW=(); SCOPE_OK=""; SCOPE_GIVEN=0; PARTIAL_OK=""; PARTIAL_GIVEN=0; FOLLOW_UP=""; FOLLOW_GIVEN=0
+TASK=""; SELF="${ORCA_TERMINAL_HANDLE:-${ORCA_AGENT_SESSION_ID:+orca_session_id:$ORCA_AGENT_SESSION_ID}}"; STATE=""; ACCEPT=1; REPORT_REQ=1; ORCA=""
+ALLOW=(); PARTIAL_OK=""; PARTIAL_GIVEN=0; FOLLOW_UP=""; FOLLOW_GIVEN=0
 die() { echo "settle.sh: $*" >&2; exit 2; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --task) TASK="${2:-}"; shift 2 ;;
     --from) SELF="${2:-}"; shift 2 ;;
     --state) STATE="${2:-}"; shift 2 ;;
-    --rename-back) RENAME=1; shift ;;
     --allow-protected) ALLOW+=(--allow-protected "${2:-}"); shift 2 ;;
     --no-acceptance) ACCEPT=0; shift ;;
     --no-report) REPORT_REQ=0; shift ;;
     --orca) ORCA="${2:-}"; shift 2 ;;
-    --accept-scope) SCOPE_OK="${2:-}"; SCOPE_GIVEN=1; shift 2 ;;
     --accept-partial) PARTIAL_OK="${2:-}"; PARTIAL_GIVEN=1; shift 2 ;;
     --follow-up) FOLLOW_UP="${2:-}"; FOLLOW_GIVEN=1; shift 2 ;;
-    -h|--help) sed -n '2,55p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,57p' "$0"; exit 0 ;;
     --allow-gate-change)
       die "$1 was removed in 1.0.58: drop the flag" ;;
+    --accept-scope|--rename-back)
+      die "$1 was removed in 1.0.59: drop the flag" ;;
     *) die "unknown argument $1" ;;
   esac
 done
 [ -n "$ORCA" ] || ORCA="$(python3 "$ST" orca-exe)"
 [ -n "$TASK" ] || die "--task is required"
-[ "$SCOPE_GIVEN" = 0 ] || [ -n "$SCOPE_OK" ] || die "--accept-scope needs a non-empty reason"
 [ "$PARTIAL_GIVEN" = 0 ] || [ -n "$PARTIAL_OK" ] || die "--accept-partial needs a reason: what you accept and what you tell the user is missing"
 [ "$FOLLOW_GIVEN" = 0 ] || [ -n "$FOLLOW_UP" ] || die "--follow-up needs the task id of the Task that does the rest"
 [ "$FOLLOW_UP" != "$TASK" ] || die "--follow-up $FOLLOW_UP is this Task itself: name the other Task that does the rest"
@@ -125,16 +126,15 @@ SCOPE_JSON='null'
 if [ "$RC" = 0 ]; then
   if SCOPE_JSON="$(python3 "$HERE/scope-check.py" --task "$TASK" --state "$STATE" --json 2>/dev/null)" && [ -n "$SCOPE_JSON" ]; then
     N_OUT="$(printf '%s' "$SCOPE_JSON" | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("outside") or []))')" || N_OUT=unknown
-    if [ "$N_OUT" != 0 ] && [ -z "$SCOPE_OK" ]; then
-      OUT="$(python3 -c "$RD"'import json,sys
+    if [ "$N_OUT" != 0 ]; then  # a warning, never a failure: the coordinator judges each file
+      SCOPE_OUT="$(python3 -c "$RD"'import json,sys
 v = json.loads(rd(sys.argv[1]).strip().splitlines()[-1]); s = json.loads(rd(sys.argv[2]))
 files = ", ".join(f["path"] for f in s["outside"][:10])
 n = len(s["outside"])  # no quotes inside the f-string: Python before 3.12 cannot read them
-v["ok"] = False
-v.setdefault("errors", []).append(f"scope: {n} file(s) outside Ownership: {files}. Judge each one; revert it, or rerun settle.sh with --accept-scope \"<reason>\"")
-print(json.dumps(v))' "$(val out "$OUT")" "$(val scope "$SCOPE_JSON")")"
-      RC=2
-      echo "settle.sh: FAIL - $N_OUT file(s) outside the Task's Ownership; judge each, then revert it or rerun with --accept-scope \"<reason>\"" >&2
+v.setdefault("warnings", []).append(f"scope: {n} file(s) outside Ownership: {files}. Judge each one.")
+print(json.dumps(v))' "$(val out "$OUT")" "$(val scope "$SCOPE_JSON")" 2>/dev/null || true)"
+      [ -z "$SCOPE_OUT" ] || OUT="$SCOPE_OUT"   # a step that printed nothing must not lose the verify output
+      echo "settle.sh: WARNING $N_OUT file(s) outside the Task's Ownership; judge each one" >&2
     fi
     # files a person must look at even when every check passed: a warning in the verify output
     CRIT_OUT="$(python3 -c "$RD"'import json,sys
@@ -153,8 +153,8 @@ if crit:
   fi
 fi
 
-# what the worker said it did not do, or still asks, plus what its prose says it left out: each of
-# them reaches the user only if it stops this Task
+# what the worker said it did not do, or still asks: each of them reaches the user only if it stops
+# this Task. What its prose says it left out is read here too and becomes a warning below.
 OPEN_JSON="$(ORCH_HERE="$HERE" python3 - "${REPORT:-}" <<'PY'
 import json, os, sys
 sys.path.insert(0, os.environ["ORCH_HERE"])
@@ -224,27 +224,27 @@ print(json.dumps(v, ensure_ascii=False))' "$(val out "$OUT")" "$(val open "$OPEN
   echo "settle.sh: FAIL - the worker left $N_OPEN item(s) not done or open; read them in ${REPORT:-the report}" >&2
 fi
 
-# a gap the worker wrote only in prose: the summary or a step's notes say a part was left out
+# a gap the worker wrote only in prose: the summary or a step's notes say a part was left out.
+# A warning, never a failure: the phrase list cannot tell a real gap from a sentence about one.
 N_FLAG="$(printf '%s' "$OPEN_JSON" | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("summaryFlags") or []))')"
-if [ "$RC" = 0 ] && [ "${N_FLAG:-0}" != 0 ] && [ -z "$PARTIAL_OK" ] && [ -z "$FOLLOW_UP" ]; then
-  OUT="$(python3 - "$(val out "$OUT")" "$(val open "$OPEN_JSON")" <<'PY'
+if [ "${N_FLAG:-0}" != 0 ]; then
+  FLAG_OUT="$(python3 - "$(val out "$OUT")" "$(val open "$OPEN_JSON")" <<'PY'
 import json, sys
 out = open(sys.argv[1], encoding="utf-8").read()
 v = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
 flags = json.loads(open(sys.argv[2], encoding="utf-8").read())["summaryFlags"]
 shown = "; ".join("%s: '%s'" % (f["where"], f["sentence"]) for f in flags[:3])
-v["ok"] = False
-v.setdefault("errors", []).append(
-    "the report says %d part(s) were left out, in prose only: %s. Read each sentence, tell the user, "
-    "then rerun settle.sh with --accept-partial \"<reason>\" or --follow-up <task id>" % (len(flags), shown))
+v.setdefault("warnings", []).append(
+    "the report says %d part(s) were left out, in prose only: %s. Read each sentence and tell the user "
+    "what is missing" % (len(flags), shown))
 print(json.dumps(v, ensure_ascii=False))
 PY
 )"
-  RC=2
-  echo "settle.sh: FAIL - the report says $N_FLAG part(s) were left out; read ${REPORT:-the report}" >&2
+  [ -z "$FLAG_OUT" ] || OUT="$FLAG_OUT"   # a step that printed nothing must not lose the verify output
+  echo "settle.sh: WARNING the report says $N_FLAG part(s) were left out; read ${REPORT:-the report}" >&2
 fi
 
-# the prose scan failing silently would be a way around the gate: say so instead
+# the prose scan failing silently would hide a gap: say so instead
 SCAN_ERR="$(printf '%s' "$OPEN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("scanError") or "")')"
 if [ -n "$SCAN_ERR" ]; then
   OUT="$(python3 - "$(val out "$OUT")" "$SCAN_ERR" <<'PY'
@@ -291,9 +291,9 @@ PY
 [ -z "$SLOW_OUT" ] || OUT="$SLOW_OUT"   # a step that printed nothing must not lose the verify output
 
 STATUS="settled"; [ "$RC" = 0 ] || STATUS="verify_failed"
-ORCH_HERE="$HERE" python3 - "$STATE" "$TASK" "$STATUS" "$(val out "$OUT")" "$(val scope "$SCOPE_JSON")" "$SCOPE_OK" "$(val open "$OPEN_JSON")" "$PARTIAL_OK" "$FOLLOW_UP" <<'PY' || echo "settle.sh: WARNING could not update state" >&2
+ORCH_HERE="$HERE" python3 - "$STATE" "$TASK" "$STATUS" "$(val out "$OUT")" "$(val scope "$SCOPE_JSON")" "$(val open "$OPEN_JSON")" "$PARTIAL_OK" "$FOLLOW_UP" <<'PY' || echo "settle.sh: WARNING could not update state" >&2
 import json, sys, time, os
-state, task, status, out, scope, scope_ok, open_items, partial_ok, follow_up = sys.argv[1:10]
+state, task, status, out, scope, open_items, partial_ok, follow_up = sys.argv[1:9]
 out, scope, open_items = (open(p, encoding="utf-8").read() for p in (out, scope, open_items))
 try:
     v = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
@@ -313,8 +313,6 @@ if isinstance(sc, dict):
     if status == "settled" and isinstance(sc.get("changed"), list):  # what the verify rule reads
         patch["changes_code"] = any(orch_state.is_product_file(f) for f in sc["changed"])
     patch["verify"]["scope_outside"] = [f.get("path") for f in sc.get("outside") or []]
-    if scope_ok and sc.get("outside"):
-        patch["verify"]["scope_accepted"] = scope_ok
     patch["verify"]["critical"] = [f.get("path") for f in sc.get("critical") or []]
 if not isinstance(sc, dict) and status == "settled":
     # the Task's files could not be listed: not knowing is not a pass, so it counts as a code change
@@ -341,7 +339,7 @@ if status == "settled":
         print("settle.sh: " + line, file=sys.stderr)
 PY
 printf '%s\n' "$OUT"
-if [ "$RENAME" = 1 ] && [ -n "$TERM_H" ] && [ -n "$BASE" ]; then
+if [ -n "$TERM_H" ] && [ -n "$BASE" ]; then
   "$ORCA" terminal rename --terminal "$TERM_H" --title "$BASE" --json >/dev/null 2>&1 || echo "settle.sh: WARNING rename failed" >&2
 fi
 exit "$RC"

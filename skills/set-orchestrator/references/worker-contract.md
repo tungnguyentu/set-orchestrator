@@ -38,7 +38,7 @@ You are an Orca worker. The coordinator cannot see this screen, so a question or
 ## Rules
 
 - An unclear point, or a decision the brief does not cover: `ask` and end your turn. Do not guess. Do not open a local question dialog.
-- Put every part of the spec you did not do on your last `orca-done.sh` line as `--not-done "<text>"`. Put every open question there as `--question "<text>"`. Both are repeatable. That line replaces what earlier calls named. The gate also reads your summary and step notes, so a gap named only there stops the Task too.
+- Put every part of the spec you did not do on your last `orca-done.sh` line as `--not-done "<text>"`. Put every open question there as `--question "<text>"`. Both are repeatable. That line replaces what earlier calls named. Only these two flags stop the Task. A gap named only in your summary or step notes is a warning the coordinator may miss.
 - Edit only the brief's Ownership paths. Leave Out of scope untouched.
 - Git: commit unless the brief says no commit. Never push or deploy. Never `git add -A`. Stay on the stated branch.
 - Subagents you start: set their model explicitly. Search and log reading go to a small model. Keep decisions and edits yourself.

@@ -9,11 +9,11 @@
 #     [--deps '<json array>'] [--from <self handle>] [--state <state file>] [--pane <path>] \
 #     [--agent <type>] [--agent-title <claude-1>] [--wave N] [--attempt 2 --retry-of <failed task id>] \
 #     [--family ak|pstack|none] [--orca <exe>] [--force-checklist] [--resend] [--dry-run] \
-#     [--role-override "<reason>"] [--allow-overlap "<reason>"] \
+#     [--role-override "<reason>"] \
 #     [--send-busy "<reason>"] [--no-commit] [--method "<skill>[,<skill>]"|none] (--request <r1>[,<r2>...] | --no-request "<reason>")
 #
 # Orca executable: --orca, else orch_state.py orca-exe (the lookup every script shares).
-# A flag that version 1.0.58 removed is exit 2 with one sentence that says to drop it. A skill family other
+# A flag that version 1.0.58 or 1.0.59 (--allow-overlap) removed is exit 2 with one sentence that says to drop it. A skill family other
 # than ak, pstack or none (--family, else the state's skill_family) is exit 2 as well, before anything is created.
 # Method skills (family pstack): the brief names only the skills of the Task's kind (orch_state.py
 # method-lines). A build Task gets the seven build skills. Titles that start with plan-, verify-
@@ -94,9 +94,10 @@
 # planner, a plan- Task goes to it.
 # A verify- Task whose --deps name a Task this terminal did is also a role mismatch.
 # --role-override "<reason>" lets a mismatch through and stores role_override. No evaluator and no planner: no check.
-# 10 path overlap (nothing created): the Ownership meets the Ownership or Protected paths of an open Task of
-# another terminal, or the Protected paths meet its Ownership (orch_state.py overlap). Chain it with --deps,
-# or --allow-overlap "<reason>" (stored as overlap_override). The entry records ownership and protected.
+# Path overlap is a warning, not a refusal: when the Ownership meets the Ownership or Protected paths of an open
+# Task of another terminal, or the Protected paths meet its Ownership (orch_state.py overlap), a WARNING on stderr
+# names each such Task and the entry records the same text as overlap. Chain the Tasks with --deps when the order
+# matters. The entry records ownership and protected.
 # 11 the terminal is in another pane (nothing created): Orca's worktreePath for --to differs from the pane.
 # Skipped when Orca does not report the path, and in --dry-run.
 # 12 the terminal is busy (nothing created): next, "terminal wait --for tui-idle" gets 10 s, and a timeout refuses the
@@ -115,7 +116,7 @@ TO=""; TITLE=""; SPEC_FILE=""; GOAL=""; CHANGE=""; OWN=""; OOS="see Task spec"; 
 SELF="${ORCA_TERMINAL_HANDLE:-${ORCA_AGENT_SESSION_ID:+orca_session_id:$ORCA_AGENT_SESSION_ID}}"; FROM_GIVEN=0; STATE=""; PANE=""; AGENT=""; AGENT_TITLE=""
 ROLE_OVERRIDE=""; ROLE_GIVEN=0
 HARD_CTX=6  # Tasks one Claude context may take since its last reset; no flag lifts it
-RETRY_OF=""; OVERLAP_OK=""; OVERLAP_GIVEN=0; SEND_BUSY=""; SEND_BUSY_GIVEN=0; METHOD=""; METHOD_GIVEN=0; METHOD_OUT=""
+RETRY_OF=""; SEND_BUSY=""; SEND_BUSY_GIVEN=0; METHOD=""; METHOD_GIVEN=0; METHOD_OUT=""
 IDLE_MS=10000  # how long a terminal gets to report tui-idle before the Task is refused (exit 12)
 REQ_IDS=(); REQ_RAW=""; REQ_GIVEN=0; NO_REQUEST=""; NO_REQ_GIVEN=0
 WAVE=1; ATTEMPT=1; ATTEMPT_GIVEN=0; FAMILY=""; ORCA=""; FORCE_CL=0; DRY=0; RESEND=0; NO_COMMIT=0
@@ -144,7 +145,6 @@ while [ $# -gt 0 ]; do
     --wave) WAVE="${2:-}"; shift 2 ;;
     --attempt) ATTEMPT="${2:-}"; ATTEMPT_GIVEN=1; shift 2 ;;
     --retry-of) RETRY_OF="${2:-}"; shift 2 ;;
-    --allow-overlap) OVERLAP_OK="${2:-}"; OVERLAP_GIVEN=1; shift 2 ;;
     --request) REQ_RAW="$REQ_RAW
 ${2:-}"; REQ_GIVEN=1; shift; [ $# -eq 0 ] || shift ;;
     --no-request) NO_REQUEST="${2:-}"; NO_REQ_GIVEN=1; shift 2 ;;
@@ -157,9 +157,11 @@ ${2:-}"; REQ_GIVEN=1; shift; [ $# -eq 0 ] || shift ;;
     --no-commit) NO_COMMIT=1; shift ;;
     --send-busy) SEND_BUSY="${2:-}"; SEND_BUSY_GIVEN=1; shift 2 ;;
     --method) METHOD="${2:-}"; METHOD_GIVEN=1; shift 2 ;;
-    -h|--help) sed -n '2,108p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,109p' "$0"; exit 0 ;;
     --tier|--tier-override|--frontier-accepted|--accept-gate-change|--keep-context|--max-per-context)
       die "$1 was removed in 1.0.58: drop the flag" ;;
+    --allow-overlap)
+      die "$1 was removed in 1.0.59: drop the flag" ;;
     *) die "unknown argument $1" ;;
   esac
   # a flag that takes a value came last: "shift 2" failed and shifted nothing
@@ -227,8 +229,7 @@ FROM=(); [ "$FROM_GIVEN" = 1 ] && FROM=(--from "$SELF")
 [ -n "$AGENT_TITLE" ] || AGENT_TITLE="$(python3 "$ST" roster-title "$STATE" "$TO" 2>/dev/null || true)"
 [ -n "$AGENT_TITLE" ] || AGENT_TITLE="${AGENT:-worker}"
 
-# ---- guards (nothing is created before they pass): input, open dispatch, context, role, overlap ----
-[ "$OVERLAP_GIVEN" = 0 ] || [ -n "$OVERLAP_OK" ] || die "--allow-overlap needs a non-empty reason"
+# ---- guards (nothing is created before they pass): input, open dispatch, context, role ----
 [ "$SEND_BUSY_GIVEN" = 0 ] || [ -n "${SEND_BUSY// /}" ] || die "--send-busy needs a reason (non-empty): why this brief may go to a busy terminal"
 # a Task that is already a retry stays one: its resend takes attempt and retry_of from its entry
 if [ "$ATTEMPT_GIVEN" = 0 ] && [ -z "$RETRY_OF" ] && [ -n "$TASK" ]; then
@@ -346,17 +347,10 @@ else
   exit 9
 fi
 
-# parallel Tasks only on disjoint Ownership and Protected paths
+# parallel Tasks belong on disjoint Ownership and Protected paths: an overlap is a warning, and the entry records it
 PROT_ONLY=(); for ((i=1; i<${#PROT[@]}; i+=2)); do PROT_ONLY+=(--protected "${PROT[$i]}"); done
 OVERLAPS="$(python3 "$ST" overlap "$STATE" --own "$OWN" ${PROT_ONLY[@]+"${PROT_ONLY[@]}"} --task "${TASK:-none}" 2>/dev/null || true)"
-if [ -z "$OVERLAPS" ]; then
-  OVERLAP_OK=""
-elif [ -n "$OVERLAP_OK" ]; then
-  echo "dispatch.sh: overlap accepted: $OVERLAP_OK" >&2
-else
-  printf 'dispatch.sh: path overlap with open Tasks; nothing created. Chain it with --deps, narrow the Ownership, or pass --allow-overlap "<reason>":\n%s\n' "$OVERLAPS" >&2
-  exit 10
-fi
+[ -z "$OVERLAPS" ] || printf 'dispatch.sh: WARNING path overlap with open Tasks. The workers may change the same files: chain the Tasks with --deps when the order matters.\n%s\n' "$OVERLAPS" >&2
 # only terminals of this pane (Orca does not enforce it); skipped when Orca does not report the path
 if [ "$DRY" = 0 ]; then
   # never send the same brief twice; before the busy probe, since a worker busy on this very Task is the usual case
@@ -479,9 +473,9 @@ fi
 # a send without the busy override clears the reason an earlier send of this Task stored
 CLEAR_BUSY=0
 [ -n "$SEND_BUSY" ] || [ -z "$(python3 "$ST" get "$STATE" "$TASK" send_busy 2>/dev/null)" ] || CLEAR_BUSY=1
-upsert "$(CLEAR_BUSY="$CLEAR_BUSY" python3 - "$TASK" "$DISPATCH" "$TO" "$AGENT" "$WAVE" "$ATTEMPT" "$SPEC_HASH" "$CHECKLIST" "$REPORT" "$SPEC_COPY" "$PANE" "$AGENT_TITLE" "$(now)" "$W_MODEL" "$W_EFFORT" "$ROLE_OVERRIDE" "$OWN" "$RETRY_OF" "$OVERLAP_OK" "${REQ_IDS[*]:-}" "$SCREEN_ANY" "$NO_REQUEST" "$DEPS" "$HERE" "$CREATED" "$NO_COMMIT" "$SEND_BUSY" ${PROT_ONLY[@]+"${PROT_ONLY[@]}"} <<'PY'
+upsert "$(CLEAR_BUSY="$CLEAR_BUSY" python3 - "$TASK" "$DISPATCH" "$TO" "$AGENT" "$WAVE" "$ATTEMPT" "$SPEC_HASH" "$CHECKLIST" "$REPORT" "$SPEC_COPY" "$PANE" "$AGENT_TITLE" "$(now)" "$W_MODEL" "$W_EFFORT" "$ROLE_OVERRIDE" "$OWN" "$RETRY_OF" "$OVERLAPS" "${REQ_IDS[*]:-}" "$SCREEN_ANY" "$NO_REQUEST" "$DEPS" "$HERE" "$CREATED" "$NO_COMMIT" "$SEND_BUSY" ${PROT_ONLY[@]+"${PROT_ONLY[@]}"} <<'PY'
 import json, os, sys
-t, d, to, ag, wave, att, h, cl, rep, spec, pane, base, now, model, effort, role_override, own, retry_of, overlap_ok, requests, screen, no_request, deps, here, created, no_commit, send_busy = sys.argv[1:28]
+t, d, to, ag, wave, att, h, cl, rep, spec, pane, base, now, model, effort, role_override, own, retry_of, overlap, requests, screen, no_request, deps, here, created, no_commit, send_busy = sys.argv[1:28]
 protected = [sys.argv[i + 1] for i in range(28, len(sys.argv) - 1) if sys.argv[i] == "--protected"]
 sys.path.insert(0, here)
 import orch_state  # noqa: E402
@@ -492,7 +486,7 @@ entry = {"task_id": t, "dispatch_id": d, "terminal": to, "agent": ag, "wave": in
          "base_title": base}
 # optional keys are written only when known, so a --resend without them keeps the earlier values
 for key, val in (("model", model), ("effort", effort), ("role_override", role_override),
-                 ("ownership", own), ("protected", protected), ("retry_of", retry_of), ("overlap_override", overlap_ok),
+                 ("ownership", own), ("protected", protected), ("retry_of", retry_of), ("overlap", overlap),
                  ("request", requests.split()), ("screen", screen), ("no_request", no_request),
                  ("no_commit", no_commit == "1"), ("send_busy", send_busy)):
     if val:
@@ -517,7 +511,7 @@ Checklist: $CHECKLIST
 Report: $REPORT
 Skill: $SKILL
 Finish ONLY: bash $SKILL/scripts/orca-done.sh --from $TO --task $TASK --dispatch $DISPATCH --checklist $CHECKLIST --report $REPORT --expect-spec-hash $SPEC_HASH --summary "…"
-Not done or a question: add --not-done "<the part of the spec you did not do>" and --question "<your question>" to that same line, once per item. The gate reads the summary too, so a gap you only name there also stops the Task, without saying exactly what is open.
+Not done or a question: add --not-done "<the part of the spec you did not do>" and --question "<your question>" to that same line, once per item. Only these two flags stop the Task and reach the user: a gap you name only in the summary is a warning the coordinator may miss.
 === TASK ===
 Goal: $GOAL
 EOF

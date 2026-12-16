@@ -18,8 +18,8 @@ has an entry, so what is written there reaches the user instead of dying in a su
 orca-done.sh passes it, because its last call is the worker's whole statement. So an item written
 here lasts only until the next orca-done.sh call. Name it on that line as well, or it is gone.
 --done-summary is the same idea for prose: orca-done.sh stores its --summary there, written over on
-every call that gives one, so a gap the worker has since closed does not stop the Task forever. The
-gate scans summary, doneSummary and the step notes. A gap written with --summary here stays in
+every call that gives one, so a gap the worker has since closed is no longer warned about. The
+gate scans summary, doneSummary and the step notes, and a hit is a warning. A gap written with --summary here stays in
 summary until the worker rewrites it.
 With --run the script exits with the command's exit code, so a failure is visible.
 """

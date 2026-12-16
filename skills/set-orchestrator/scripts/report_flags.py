@@ -8,8 +8,8 @@ report's summary and over each step's notes.
 
   report_flags.py REPORT.json      print one JSON object {"flags": [{where, phrase, sentence}]}
 
-A hit is a warning with the sentence that matched, and settle.sh fails the Task until the
-coordinator judges it (--accept-partial or --follow-up), the same as a --not-done item.
+A hit is a warning with the sentence that matched. settle.sh stores it as verify.summary_flags
+and does not fail the Task: the coordinator reads the sentence and judges it.
 
 What the heuristic does NOT catch, by design (it would cost false positives):
   - a negation that does not sit in front of the phrase: "the export was not skipped" hits.

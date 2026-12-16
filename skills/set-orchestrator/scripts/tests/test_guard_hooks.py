@@ -719,7 +719,7 @@ class TestBusyTerminalRefused(BusyBase):
         env = dict(os.environ, **self.env)
         for k in ("ORCA_TERMINAL_HANDLE", "ORCA_CLI_COMMAND"):
             env.pop(k, None)
-        for flag in ("--send-busy", "--allow-overlap", "--role-override"):
+        for flag in ("--send-busy", "--role-override"):
             with self.subTest(flag=flag):
                 try:
                     r = subprocess.run(self.args(flag), cwd=self.repo, env=env, capture_output=True, text=True,

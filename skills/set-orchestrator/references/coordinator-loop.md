@@ -238,11 +238,11 @@ Step 3, after the send. Glance once with `ORCA terminal read --terminal <h> --li
 
 Step 5, verify yourself, because an agent can overstate what it did.
 
-1. Run `settle.sh`, whatever the body says, and read its JSON `errors`.
+1. Run `settle.sh`, whatever the body says, and read its JSON `errors` and `warnings`.
 2. Exit 0 still needs your eye. Check `unverifiedItems` (plain-text evidence) yourself, and check that the evidence matches the diff.
 3. Read the diff: `git log --oneline -3`, `git show --stat <hash>`. It must stay inside Ownership and must not damage out-of-scope files. Test counts must be plausible. Rerun the acceptance commands when in doubt. For a no-commit Task, use `git status --short` and read the changed files.
-4. Scope. Judge each file outside Ownership. A test or a note next to an owned file is normal: accept it and name it in the final report. An unrelated file is scope creep: send a follow-up Task to revert it. When the file belonged to the change, accept it and widen Ownership in the next spec.
-5. Open items of the worker: `notDone`, `questions`, or a gap named in the report's prose. Read each one. Answer a question, or tell the user what is missing. Then accept the Task as partial, or dispatch the rest as a follow-up. Never settle around them, because that is how a part the user asked for disappears. When a worker finds a new way to say that work was left out, add the phrase to `scripts/report_flags.py`.
+4. Scope. `settle.sh` lists the files outside Ownership as a `scope:` warning and does not fail the Task. Judge each file. A test or a note next to an owned file is normal: accept it and name it in the final report. An unrelated file is scope creep: send a follow-up Task to revert it. When the file belonged to the change, accept it and widen Ownership in the next spec.
+5. Open items of the worker: `notDone` and `questions` fail the Task. A gap named in the report's prose is only a warning. Read each one. Answer a question, or tell the user what is missing. Then accept the Task as partial, or dispatch the rest as a follow-up. Never settle around them, because that is how a part the user asked for disappears. When a worker finds a new way to say that work was left out, add the phrase to `scripts/report_flags.py`.
 6. Skill use. An implementation or bug Task with no skill call in its body or transcript (`worker-read --dispatch <id> --source transcript`) is a verification issue. Note it and name the skill in the retry spec.
 
 Step 6, own context. At every wave boundary and after each `check --wait` return, read your own `Context ██░░ NN%` line with `ORCA terminal read --terminal $SELF --limit 20`. A chat session cannot read itself: use the figure the harness shows you, or treat every third wave as the threshold. Above 70 %:

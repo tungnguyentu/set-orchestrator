@@ -348,7 +348,7 @@ class TestWorkerOpenItems(LedgerBase):
 
     def settle(self, *extra):
         return sh(["bash", os.path.join(SCRIPTS, "settle.sh"), "--from", "term_self", "--task", "task_fake01",
-                   "--orca", self.orca, "--no-report", "--rename-back", *extra], self.repo, self.env)
+                   "--orca", self.orca, "--no-report", *extra], self.repo, self.env)
 
     def start(self):
         self.assertEqual(self.dispatch("--no-request", "test Task").returncode, 0)

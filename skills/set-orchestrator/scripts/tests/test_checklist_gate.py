@@ -310,11 +310,11 @@ class TestEvidence(Repo):
         rc, _, _ = self.with_ev("package.json:3")
         self.assertEqual(rc, 2)
 
-    def test_plain_text_is_warning_not_failure(self):
+    def test_plain_text_is_listed_as_unverified_without_a_warning(self):
         rc, s, err = self.with_ev("looked fine to me")
         self.assertEqual(rc, 0, err)
         self.assertEqual(s["unverifiedItems"], ["1", "2"])
-        self.assertTrue(any("unverified" in w for w in s["warnings"]))
+        self.assertFalse([w for w in s["warnings"] if "plain text" in w or "unverified" in w], s["warnings"])
 
     def test_url_is_not_a_file(self):
         rc, _, err = self.with_ev("checked http://localhost:3000 and example.com:443")
@@ -393,7 +393,7 @@ class DispatchBase(Repo):
 
     def settle(self):
         return sh(["bash", os.path.join(SCRIPTS, "settle.sh"), "--from", "term_self", "--task", "task_fake01",
-                   "--orca", self.orca, "--no-report", "--rename-back"], self.repo, self.env)
+                   "--orca", self.orca, "--no-report"], self.repo, self.env)
 
     def entry(self):
         return rj(self.state)["dispatches"][0]

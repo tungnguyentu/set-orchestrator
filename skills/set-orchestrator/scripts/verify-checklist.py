@@ -32,15 +32,16 @@ Evidence (per item marked passes=true):
                                      host:port such as 127.0.0.1:8080 is not a file)
   <cmd> -> exit N, N != 0            fail, unless suffixed "(expected fail)" (mark-item --expect-fail)
   <cmd> -> exit 0                    verified only when <cmd> is an acceptance command re-run here
-                                     (--rerun-acceptance); otherwise a "claim": unverified warning
-  anything else (plain text)         "unverified" warning in the JSON summary -> not a failure
+                                     (--rerun-acceptance); otherwise a "claim": unverified
+  anything else (plain text)         the item id is listed in "unverifiedItems" -> not a failure
 
 --protected-diff   collects changed paths (vs --base or the checklist's baseRef, plus staged,
                    unstaged and untracked files) and fails when one matches protectedPaths
                    (glob or path prefix) and is not given with --allow-protected. A protected
                    file that was already uncommitted at dispatch (the checklist's hashed
                    protectedBaseline) and still has the same content is not a violation; it is
-                   listed as protectedPreexisting. It sees the
+                   listed as protectedPreexisting. Python byte-code caches (a __pycache__
+                   directory at any depth, a *.pyc file) are never a violation. It sees the
                    WHOLE worktree: concurrent Tasks in one worktree trip each other, so only run
                    Tasks in parallel when their Ownership and Protected paths do not overlap.
 --rerun-acceptance runs every acceptanceCommands entry with sh -c in --cwd and requires exit 0.
@@ -447,7 +448,6 @@ def main():
         summary["passed"] += 1
         if not c["verified"]:
             summary["unverifiedItems"].append(iid)
-            warns.append(f"item {iid} evidence is plain text (unverified; check it yourself): {ev[:120]}")
 
     if a.require_report:
         summary["report"] = os.path.abspath(a.require_report)
@@ -489,6 +489,8 @@ def main():
             for path in sorted(changed):
                 if path.startswith(".orca/"):
                     continue
+                if "__pycache__" in path.split("/") or path.endswith(".pyc"):
+                    continue  # byte-code a test run leaves behind is nobody's change
                 hit = next((p for p in prot if matches(path, p)), None)
                 if hit and path in baseline and baseline[path] == path_signature(os.path.join(top, path)):
                     summary["protectedPreexisting"].append(path)  # uncommitted before the Task, untouched since

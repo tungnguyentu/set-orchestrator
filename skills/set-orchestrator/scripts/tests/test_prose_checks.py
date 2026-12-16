@@ -299,14 +299,15 @@ class TestNoCommitScope(ProseBase):
         wr(os.path.join(self.repo, "src", "app.py"), "a = 9\n")
         self.mark_all(task)
         s = self.settle_task(task)
-        self.assertEqual(s.returncode, 2, s.stdout + s.stderr)
+        self.assertEqual(s.returncode, 0, s.stdout + s.stderr)
         v = json.loads(s.stdout.strip().splitlines()[-1])
-        self.assertTrue([x for x in v["errors"] if x.startswith("scope:") and "src/other.py" in x
-                         and "migrations/0001_add.py" in x and "--accept-scope" in x], v["errors"])
+        self.assertTrue([w for w in v["warnings"] if w.startswith("scope: 2 file(s) outside Ownership:")
+                         and "src/other.py" in w and "migrations/0001_add.py" in w
+                         and w.endswith("Judge each one.")], v["warnings"])
+        self.assertFalse(v.get("errors"), v)
+        self.assertIn("WARNING 2 file(s) outside the Task's Ownership", s.stderr)
         self.assertTrue([w for w in v["warnings"] if "human review" in w and "migrations/0001_add.py" in w],
                         v["warnings"])
-        s = self.settle_task(task, "--accept-scope", "the coordinator commits the migration with the fix")
-        self.assertEqual(s.returncode, 0, s.stdout + s.stderr)
         e = next(d for d in self.entries() if d["task_id"] == task)
         self.assertEqual(e["verify"]["critical"], ["migrations/0001_add.py"])
         self.assertEqual(sorted(e["verify"]["scope_outside"]), ["migrations/0001_add.py", "src/other.py"])
@@ -321,13 +322,12 @@ class TestNoCommitScope(ProseBase):
             open(os.path.join(junk, "%05d-%s.txt" % (i, "x" * 120)), "w").close()
         self.mark_all(task)
         s = self.settle_task(task)
-        self.assertEqual(s.returncode, 2, s.stdout[-500:] + s.stderr[-500:])
-        self.assertNotIn("could not update state", s.stderr)
-        v = json.loads(s.stdout.strip().splitlines()[-1])
-        self.assertTrue([x for x in v["errors"] if x.startswith("scope: %d file(s)" % count)], v["errors"])
-        s = self.settle_task(task, "--accept-scope", "the files were in the tree before the Task")
         self.assertEqual(s.returncode, 0, s.stdout[-500:] + s.stderr[-500:])
         self.assertNotIn("could not update state", s.stderr)
+        v = json.loads(s.stdout.strip().splitlines()[-1])
+        self.assertTrue([w for w in v["warnings"] if w.startswith("scope: %d file(s) outside Ownership" % count)],
+                        v["warnings"])
+        self.assertFalse(v.get("errors"), v.get("errors"))
         e = next(d for d in self.entries() if d["task_id"] == task)
         self.assertEqual(e["status"], "settled")
         self.assertEqual(len(e["verify"]["scope_outside"]), count)
@@ -450,7 +450,7 @@ class TestBriefGitLines(ProseBase):
         self.assertEqual(line.split(":", 1)[1].split(), ["/poteto-mode", "/tdd", "/how", "/why", "/architect",
                                                          "/blast-radius", "/interrogate"])
         os.makedirs(os.path.join(self.env["CLAUDE_CONFIG_DIR"], "plugins", "cache", "cursor-plugins", "pstack"))
-        sent = self.ok(self.to("term_w2", "--family", "pstack", "--allow-overlap", "both Tasks only exist in this test"))
+        sent = self.ok(self.to("term_w2", "--family", "pstack"))
         line = rd(sent["brief"]).splitlines()[-1]
         self.assertTrue(all(n.startswith("/pstack:") for n in line.split(": ", 1)[1].split()), line)
         self.assertEqual(len(line.split(": ", 1)[1].split()), 7)
@@ -616,14 +616,15 @@ class TestRunReport(unittest.TestCase):
                 {"task_id": "t1", "task_title": "fix app", "base_title": "claude-1", "tier": "standard",
                  "attempt": 1, "status": "settled", "verify": {"scope_accepted": "the helper the spec named"}},
                 {"task_id": "t2", "task_title": "add export", "base_title": "claude-2", "tier": "heavy",
-                 "attempt": 1, "status": "verify_failed"},
+                 "attempt": 1, "status": "verify_failed", "overlap_override": "same file, another function"},
                 {"task_id": "t3", "task_title": "add export", "base_title": "claude-3", "tier": "heavy",
                  "attempt": 2, "retry_of": "t2", "status": "settled", "tier_override": "no opus idle",
                  "verify": {"partial_accepted": "the second tab comes later"}},
                 {"task_id": "t4", "task_title": "drop import", "base_title": "codex-4", "tier": "standard",
                  "attempt": 1, "status": "abandoned", "abandon_reason": "user dropped it", "abandon_user_said": "bỏ đi"},
                 {"task_id": "t5", "task_title": "verify-export", "base_title": "claude-1", "tier": "standard",
-                 "attempt": 1, "status": "active", "role_override": "the evaluator is busy"},
+                 "attempt": 1, "status": "active", "role_override": "the evaluator is busy",
+                 "overlap": "t3 on claude-3: src/app.py / src/app.py"},
             ],
             "requests": [
                 {"id": "r1", "status": "open", "text": "change the save button", "restated": "Billing tab, Save"},
@@ -655,6 +656,10 @@ class TestRunReport(unittest.TestCase):
                 self.assertIn(w, row)
         first = next(ln for ln in out.splitlines() if ln.lower().startswith("first-attempt"))
         self.assertEqual(first, "First-attempt passes: 1/2")
+        # keys an older version stored (scope_accepted, overlap_override) are still printed
+        for want in ("t1 scope accepted: the helper the spec named", "t2 overlap override: same file, another function",
+                     "t5 path overlap: t3 on claude-3: src/app.py / src/app.py"):
+            self.assertIn(want, out)
         for want in ("the evaluator is busy", "the helper the spec named", "the second tab comes later",
                      "user dropped it", "bỏ đi", "r1", "Billing tab, Save", "r2", "only the first tab", "q1",
                      "Which tab first?"):
@@ -838,8 +843,8 @@ class TestOneOrcaLookup(ProseBase):
                 e["dispatch_id"], "--checklist", e["checklist"], "--cwd", self.repo, "--dry-run"], self.repo, self.dev_env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("orca-dev orchestration send", r.stdout)
-        r = sh(["bash", os.path.join(SCRIPTS, "settle.sh"), "--from", "term_self", "--task", task, "--no-report",
-                "--rename-back"], self.repo, self.dev_env)
+        r = sh(["bash", os.path.join(SCRIPTS, "settle.sh"), "--from", "term_self", "--task", task, "--no-report"],
+               self.repo, self.dev_env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         sh(["bash", os.path.join(SCRIPTS, "open-agents.sh"), "--pane", self.repo, "--open", "claude"], self.repo,
            {**self.dev_env, "ORCH_LAUNCH_FILE": os.path.join(self.tmp, "launch.json")})

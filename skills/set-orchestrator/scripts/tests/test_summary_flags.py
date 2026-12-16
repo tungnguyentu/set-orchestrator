@@ -1,4 +1,4 @@
-"""A gap the worker wrote only in prose stops the Task, and a slow acceptance is warned about.
+"""A gap the worker wrote only in prose is a warning, and a slow acceptance is warned about.
 
 Covers report_flags.py, settle.sh (summary_flags and the slow-acceptance warning) and the
 orca-done.sh --summary that now reaches the report.
@@ -129,7 +129,7 @@ class FlagBase(base.DispatchBase):
         return rj(self.state)["dispatches"][0]["verify"]
 
 
-class TestSummaryFlagsStopTheTask(FlagBase):
+class TestSummaryFlagsWarn(FlagBase):
     def test_a_clean_report_settles(self):
         self.start()
         self.report(summary="Both tabs work. Nothing was skipped.")
@@ -138,34 +138,53 @@ class TestSummaryFlagsStopTheTask(FlagBase):
         self.assertEqual(self.entry()["status"], "settled")
         self.assertEqual(self.verify_block()["summary_flags"], [])
 
-    def test_a_gap_in_the_summary_fails_the_task_with_the_sentence(self):
+    def test_a_gap_in_the_summary_is_a_warning_with_the_sentence(self):
         self.start()
         self.report(summary="The first tab is wired. The second tab is not done.")
         r = self.settle()
-        self.assertEqual(r.returncode, 2, r.stdout)
-        self.assertEqual(self.entry()["status"], "verify_failed")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.entry()["status"], "settled")
         flags = self.verify_block()["summary_flags"]
         self.assertEqual(len(flags), 1)
         self.assertEqual(flags[0]["where"], "summary")
         self.assertIn("second tab is not done", flags[0]["sentence"])
-        self.assertIn("left out", r.stdout)
-        self.assertIn("--accept-partial", r.stdout)
+        v = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertIs(v["ok"], True)
+        self.assertFalse(v.get("errors"), v)
+        warned = [w for w in v["warnings"] if "left out" in w and "second tab is not done" in w]
+        self.assertEqual(len(warned), 1, v["warnings"])
+        self.assertEqual([w for w in self.verify_block()["warnings"] if "left out" in w], warned)
+        self.assertIn("settle.sh: WARNING the report says 1 part(s) were left out", r.stderr)
 
-    def test_a_gap_in_a_step_note_fails_the_task(self):
+    def test_a_gap_in_a_step_note_is_recorded_and_warned_about(self):
         self.start()
         self.report(summary="Done.", notes="Phần export chưa làm.")
         r = self.settle()
-        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.verify_block()["summary_flags"][0]["where"], "step 2 notes")
+        self.assertTrue([w for w in self.verify_block()["warnings"] if "step 2 notes" in w])
 
-    def test_accept_partial_and_follow_up_are_the_two_ways_out(self):
+    def test_a_not_done_item_next_to_a_prose_gap_still_fails_the_task(self):
+        self.start()
+        self.report(summary="The second tab is not done.")
+        e = self.entry()
+        body = rj(e["report"])
+        body["notDone"] = ["the second tab"]
+        self.raw_report(e, body)
+        r = self.settle()
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertEqual(self.entry()["status"], "verify_failed")
+        self.assertIn("--accept-partial", r.stdout)
+        self.assertEqual(len(self.verify_block()["summary_flags"]), 1)
+
+    def test_an_accepted_partial_is_still_recorded_next_to_a_prose_gap(self):
         self.start()
         self.report(summary="The second tab is not done.")
         r = self.settle("--accept-partial", "told the user, it ships next Task")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.verify_block()["partial_accepted"], "told the user, it ships next Task")
 
-    def test_a_follow_up_task_also_settles_it(self):
+    def test_a_follow_up_task_is_still_recorded_next_to_a_prose_gap(self):
         self.start()
         self.report(summary="I skipped the CSV export.")
         later = dict(self.entry())
@@ -206,12 +225,14 @@ class TestSummaryFlagsStopTheTask(FlagBase):
         r = self.done(e, "--summary", "The second tab is not done.")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("second tab is not done", rj(e["report"])["doneSummary"])
-        self.assertEqual(self.settle().returncode, 2)
+        self.assertEqual(self.settle().returncode, 0)
+        self.assertEqual(self.verify_block()["summary_flags"][0]["where"], "done summary")
 
     def test_a_second_orca_done_clears_the_gap_its_first_summary_named(self):
         e = self.start()
         self.assertEqual(self.done(e, "--summary", "Tab one is wired. The second tab is not done.").returncode, 0)
-        self.assertEqual(self.settle().returncode, 2)
+        self.assertEqual(self.settle().returncode, 0)
+        self.assertEqual(len(self.verify_block()["summary_flags"]), 1)
         self.assertEqual(self.done(e, "--summary", "Both tabs are wired and tested.").returncode, 0)
         self.assertEqual(rj(e["report"])["doneSummary"], "Both tabs are wired and tested.")
         r = self.settle()
@@ -223,7 +244,8 @@ class TestSummaryFlagsStopTheTask(FlagBase):
         self.report(summary="The second tab is not done.")
         self.assertEqual(self.done(e, "--summary", "All tabs are wired.").returncode, 0)
         self.assertEqual(rj(e["report"])["summary"], "The second tab is not done.")
-        self.assertEqual(self.settle().returncode, 2)
+        self.assertEqual(self.settle().returncode, 0)
+        self.assertEqual([f["where"] for f in self.verify_block()["summary_flags"]], ["summary"])
 
     def test_a_summary_that_starts_with_a_dash_is_not_read_as_a_flag(self):
         e = self.start()
@@ -266,8 +288,9 @@ class TestSummaryFlagsStopTheTask(FlagBase):
                 self.start()
                 self.raw_report(self.entry(), body)
                 r = self.settle()
-                self.assertEqual(r.returncode, 2, r.stdout)
+                self.assertEqual(r.returncode, 0, r.stdout)
                 self.assertEqual(len(self.verify_block()["summary_flags"]), 1, self.verify_block())
+                self.assertTrue([w for w in self.verify_block()["warnings"] if "left out" in w])
 
     def test_a_read_step_that_produces_nothing_fails_the_task(self):
         self.start()
@@ -340,8 +363,8 @@ class TestSlowAcceptanceWarning(base.DispatchBase):
         self.assertFalse([w for w in v["warnings"] if "limit" in w], v["warnings"])
 
 
-class TestAProseGapBlocksTheRequest(unittest.TestCase):
-    """A gap the worker wrote only in prose keeps its request open, exactly like a not-done item."""
+class TestOnlyNamedItemsBlockTheRequest(unittest.TestCase):
+    """A not-done item or a worker question keeps its request open; a gap written only in prose does not."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="orca-prose-req-")
@@ -369,17 +392,25 @@ class TestAProseGapBlocksTheRequest(unittest.TestCase):
         r = self.close({"not_done": [], "worker_questions": [], "summary_flags": []})
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def test_a_prose_gap_with_a_running_follow_up_refuses_done(self):
-        flags = [{"where": "summary", "phrase": "not done", "sentence": "The second tab is not done."}]
-        r = self.close({"not_done": [], "worker_questions": [], "summary_flags": flags}, follow="active")
+    FLAGS = [{"where": "summary", "phrase": "not done", "sentence": "The second tab is not done."}]
+
+    def test_a_prose_gap_alone_does_not_refuse_done(self):
+        r = self.close({"not_done": [], "worker_questions": [], "summary_flags": self.FLAGS})
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_not_done_item_with_a_running_follow_up_refuses_done(self):
+        r = self.close({"not_done": ["the second tab"], "worker_questions": [], "summary_flags": self.FLAGS},
+                       follow="active")
         self.assertEqual(r.returncode, 2, r.stdout)
         self.assertIn("not settled", r.stderr)
 
-    def test_a_prose_gap_that_nothing_resolved_refuses_done(self):
-        flags = [{"where": "summary", "phrase": "not done", "sentence": "The second tab is not done."}]
-        r = self.close({"not_done": [], "worker_questions": [], "summary_flags": flags})
-        self.assertEqual(r.returncode, 2, r.stdout)
-        self.assertIn("item(s) the worker left", r.stderr)
+    def test_a_not_done_item_or_a_question_that_nothing_resolved_refuses_done(self):
+        for verify in ({"not_done": ["the second tab"], "worker_questions": []},
+                       {"not_done": [], "worker_questions": ["which tab first?"]}):
+            with self.subTest(verify=verify):
+                r = self.close(dict(verify, summary_flags=[]))
+                self.assertEqual(r.returncode, 2, r.stdout)
+                self.assertIn("1 item(s) the worker left", r.stderr)
 
 
 if __name__ == "__main__":

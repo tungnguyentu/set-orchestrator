@@ -75,8 +75,8 @@
   orch_state.py request-close STATE ID... (--done TEXT | --partial TEXT | --no-work TEXT) [--evidence TEXT]
                                                  all ids are written or none (exit 2). --done is refused while a
                                                  Task of the request, or a Task one of them retries, is dispatched
-                                                 or active, and while a settled Task left not-done items, open
-                                                 questions or prose gaps that nothing resolved.
+                                                 or active, and while a settled Task left not-done items or open
+                                                 questions that nothing resolved.
                                                  Abandoned and dispatch_failed Tasks are not open
                                                  work: they neither block nor count. With no settled Task, --done
                                                  needs --evidence "<what a reader can check>". --partial and
@@ -999,18 +999,16 @@ def last_attempt(state, task_id):
 
 
 def unresolved_items(state, task_id, entry, seen=None):
-    """Not-done items, worker questions or prose gaps of a settled Task that nothing resolved yet.
+    """Not-done items and worker questions of a settled Task that nothing resolved yet.
 
-    A gap the worker wrote only in prose (verify.summary_flags) counts exactly like a not-done item,
-    or a request could be closed as done while the Task that does the rest is still running.
+    A gap the worker wrote only in prose (verify.summary_flags) is a warning of settle.sh and does not
+    count here: only what the worker named with --not-done or --question holds a request open.
     An accepted partial resolves them. A follow-up Task resolves them only once that Task is itself
     settled and clean, because an active follow-up is still work the user was promised. A follow-up
     that failed and was retried is judged by its last attempt, so a settled retry resolves them too."""
     seen = seen if seen is not None else set()
     v = entry.get("verify") or {}
-    flags = [str(f.get("sentence") or f) if isinstance(f, dict) else str(f)
-             for f in (v.get("summary_flags") or []) if f]
-    items = list(v.get("not_done") or []) + list(v.get("worker_questions") or []) + flags
+    items = list(v.get("not_done") or []) + list(v.get("worker_questions") or [])
     if not items or v.get("partial_accepted"):
         return []
     follow = v.get("follow_up")
@@ -1525,9 +1523,11 @@ def request_stats(state):
 
 
 # ---- the final report --------------------------------------------------------------------------
-# (entry key, label) of every override and accepted reason a dispatch or a settle can store
+# (entry key, label) of every override and accepted reason a dispatch or a settle can store, and of the
+# path overlap a dispatch warned about. overlap_override and scope_accepted are no longer written: an
+# entry of an older version may hold them, and the report still prints them.
 OVERRIDE_KEYS = (("role_override", "role override"), ("overlap_override", "overlap override"),
-                 ("send_busy", "sent to a busy terminal"))
+                 ("overlap", "path overlap"), ("send_busy", "sent to a busy terminal"))
 VERIFY_KEYS = (("scope_accepted", "scope accepted"), ("partial_accepted", "partial accepted"),
                ("follow_up", "follow-up Task"))
 
