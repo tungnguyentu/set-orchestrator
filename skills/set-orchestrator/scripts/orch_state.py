@@ -1086,6 +1086,96 @@ def verify_next_line(state, task_id):
             + ". The request is not closed as done before that Task passed.")
 
 
+CONTEXT_TASK_CAP = 6  # Tasks one Claude context takes before fresh-worker.sh; dispatch.sh refuses the next (HARD_CTX)
+
+
+def settle_next_lines(state, state_path, task_id, scripts_dir=None, open_only=False):
+    """The "NEXT ..." lines settle.sh prints once the Task's status is written: the orchestrator's next step.
+
+    open_only says that the gate passed and only the worker's open items failed the Task."""
+    here = scripts_dir or os.path.dirname(os.path.abspath(__file__))
+    d = find_entry(state, task_id)
+    if d is None:
+        return []
+    rows = [x for x in state.get("dispatches") or [] if isinstance(x, dict)]
+    evaluators = " or ".join(str(r.get("title") or r.get("handle")) for r in roster_rows(state)
+                             if r.get("role") == "evaluator") or "a worker that did not write the code"
+    title, lines = task_title(d), []
+
+    def retry_of(tid, entry):
+        deps = dep_ids(entry.get("deps"))
+        return (f"bash {here}/dispatch.sh --to <idle worker whose role fits> --title \"{task_title(entry)} (retry)\" "
+                f"--attempt 2 --retry-of {tid} --ownership \"{entry.get('ownership') or '<same Ownership>'}\""
+                + (f" --deps '{json.dumps(deps)}'" if deps else "") + " and the other flags of the first dispatch")
+
+    if d.get("status") == "verify_failed":
+        checked = dep_ids(d.get("deps")) if is_verify_title(title) else []
+        if checked:
+            # a verify Task reports its findings as open items: accepting them would mark the checked Task verified
+            target = find_entry(state, checked[0]) if len(checked) == 1 else None
+            if target is not None and target.get("retry_of"):
+                how = (f"{checked[0]} is already a retry, so it stops: tell the user, and name both attempts in the "
+                       "final report")
+            else:
+                how = ("retry that Task once: " + (retry_of(checked[0], target) if target is not None else
+                                                   "dispatch.sh --attempt 2 --retry-of <its id> with its Ownership "
+                                                   "and deps")
+                       + ". Start its spec with \"Previous attempt missed: <findings>\", then dispatch a new verify "
+                         "Task for the retry")
+            lines.append(f"NEXT verify Task {task_id} did not pass. A finding against {', '.join(checked)} means that "
+                         f"Task failed verification: {how}. Do not settle a finding with --accept-partial. When the "
+                         "check itself could not run, fix the cause and dispatch the verify Task again.")
+        elif open_only:
+            lines.append(f"NEXT {task_id} passed its gate, but the worker left open items: tell the user what is "
+                         f"missing, then rerun bash {here}/settle.sh --state {state_path} --task {task_id} with "
+                         '--accept-partial "<what you accept>" or --follow-up <id of the Task that does the rest>.')
+        elif d.get("retry_of"):
+            lines.append(f"NEXT {task_id} is the second failure of {d['retry_of']}: the Task stops. Do not dispatch "
+                         "it again. Tasks that depend on it stay blocked. Tell the user, and name both attempts in "
+                         "the final report.")
+        else:
+            lines.append(f"NEXT {task_id} failed its gate. If the cause is not the worker's, stop and tell the user. "
+                         f"Else retry once: {retry_of(task_id, d)}. Start its spec with \"Previous attempt failed: "
+                         "<reason>\".")
+    elif d.get("status") == "settled":
+        line = verify_next_line(state, task_id)
+        if line:
+            lines.append(line)
+        mine = {str(task_id), str(d.get("retry_of") or "")} | set(dep_ids(d.get("deps")))
+        st = os.path.join(here, "orch_state.py")
+        for r in state.get("requests") or []:
+            if (not isinstance(r, dict) or r.get("status") not in OPEN_REQUEST_STATUSES
+                    or not mine & {str(t) for t in r.get("tasks") or []}):
+                continue
+            blockers, _running, settled = request_work(state, r)
+            # a plan is never the end of a request, and the Tasks still to come are not in the ledger yet
+            if settled and not blockers and not title.lower().startswith("plan-"):
+                lines.append(f"NEXT every Task dispatched for request {r.get('id')} is settled and verified. If the "
+                             "request needs no further Task, tell the user the result, then python3 "
+                             f"{st} request-close {state_path} {r.get('id')} "
+                             '--done "<evidence a reader can check>".')
+        if (not title.lower().startswith("verify-regression")
+                and not any(x.get("status") in OPEN_STATUSES for x in rows)
+                and not any(x.get("status") == "settled" and needs_verify(x) for x in rows)):
+            last = max((i for i, x in enumerate(rows) if x.get("status") == "settled"
+                        and task_title(x).lower().startswith("verify-regression")), default=-1)
+            if any(x.get("status") == "settled" and x.get("changes_code") is True for x in rows[last + 1:]):
+                lines.append("NEXT no Task is open. If this Run has no implement Task left, dispatch "
+                             f"verify-regression-<run slug> to {evaluators} before the final report: --acceptance "
+                             "\"<the whole test suite>\" --no-request \"regression check of the Run\".")
+    else:
+        return []
+    handle = d.get("terminal")
+    agent = str((roster_entry(state, handle) or {}).get("agent") or d.get("agent") or "").lower()
+    if handle and agent.startswith("claude"):
+        n = tasks_since_reset(state, handle)
+        if n >= CONTEXT_TASK_CAP:
+            lines.append(f"NEXT {d.get('base_title') or handle} took {n} Tasks since its last context reset and "
+                         f"takes no more: bash {here}/fresh-worker.sh --terminal {handle} --state {state_path} "
+                         "before its next brief.")
+    return lines
+
+
 def verify_stats(state):
     """How much of the code-changing work was verified, by whom, and how often a verify Task failed."""
     rows = [d for d in state.get("dispatches") or [] if isinstance(d, dict)]

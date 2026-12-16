@@ -50,8 +50,15 @@
 # not a .md file; read from scope-check.py's `changed`). A Task with changes_code holds its request open until
 # a verify-<title> Task with --deps on it passed: that settle writes verified_by {task, worker, agent, model, at}
 # into each dep. Files the worker left uncommitted in its own Ownership count as changed. A Task whose files
-# cannot be listed ("scope not checked") counts as a code change, unless its title starts with plan-, verify- or docs-. After a Task that changed code this script prints "NEXT ... dispatch verify-..." with the
-# evaluator's name. Only "orch_state.py verify-waive ... --user-said" lifts it.
+# cannot be listed ("scope not checked") counts as a code change, unless its title starts with plan-, verify- or
+# docs-. Only "orch_state.py verify-waive ... --user-said" lifts it.
+# Next step: once the status is written, stderr gets one "settle.sh: NEXT ..." line per step that is now due
+# (orch_state.py settle_next_lines). A Task that changed code: dispatch verify-<title> to the evaluator. A failed
+# gate: the one retry with dispatch.sh --attempt 2 --retry-of, or that the Task stops after a second failure.
+# Open items of the worker: the rerun with --accept-partial or --follow-up. A verify Task that did not pass: the
+# retry of the Task it checked. Every Task dispatched for a request settled and verified (not after a plan- Task):
+# the request-close --done command. No Task open after a code change: verify-regression-<run>.
+# A Claude worker at 6 Tasks since its last context reset: the fresh-worker.sh command.
 # Exit: verify-checklist's exit code (0 pass, 2 fail); 2 also for bad input and for a worker's open items.
 # Not done here: the performance checklist and skill use
 # (SKILL.md loop step 5) and the reuse/retain/release accounting (step 6).
@@ -73,7 +80,7 @@ while [ $# -gt 0 ]; do
     --orca) ORCA="${2:-}"; shift 2 ;;
     --accept-partial) PARTIAL_OK="${2:-}"; PARTIAL_GIVEN=1; shift 2 ;;
     --follow-up) FOLLOW_UP="${2:-}"; FOLLOW_GIVEN=1; shift 2 ;;
-    -h|--help) sed -n '2,57p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,64p' "$0"; exit 0 ;;
     --allow-gate-change)
       die "$1 was removed in 1.0.58: drop the flag" ;;
     --accept-scope|--rename-back)
@@ -209,6 +216,7 @@ PY
   RC=2
   echo "settle.sh: FAIL - the report's open items could not be read; read ${REPORT:-the report} yourself" >&2
 fi
+OPEN_ONLY=0  # 1: the gate passed and only the worker's open items fail the Task
 N_OPEN="$(printf '%s' "$OPEN_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d["notDone"])+len(d["questions"]))')"
 if [ "$RC" = 0 ] && [ "${N_OPEN:-0}" != 0 ] && [ -z "$PARTIAL_OK" ] && [ -z "$FOLLOW_UP" ]; then
   OUT="$(python3 -c "$RD"'import json,sys
@@ -220,7 +228,7 @@ v.setdefault("errors", []).append(
     f"worker left {len(items)} item(s) not done or open: " + "; ".join(items[:5]) +
     ". Tell the user, then rerun settle.sh with --accept-partial \"<reason>\" or --follow-up <task id>")
 print(json.dumps(v, ensure_ascii=False))' "$(val out "$OUT")" "$(val open "$OPEN_JSON")")"
-  RC=2
+  RC=2; OPEN_ONLY=1
   echo "settle.sh: FAIL - the worker left $N_OPEN item(s) not done or open; read them in ${REPORT:-the report}" >&2
 fi
 
@@ -291,7 +299,7 @@ PY
 [ -z "$SLOW_OUT" ] || OUT="$SLOW_OUT"   # a step that printed nothing must not lose the verify output
 
 STATUS="settled"; [ "$RC" = 0 ] || STATUS="verify_failed"
-ORCH_HERE="$HERE" python3 - "$STATE" "$TASK" "$STATUS" "$(val out "$OUT")" "$(val scope "$SCOPE_JSON")" "$(val open "$OPEN_JSON")" "$PARTIAL_OK" "$FOLLOW_UP" <<'PY' || echo "settle.sh: WARNING could not update state" >&2
+ORCH_HERE="$HERE" OPEN_ONLY="$OPEN_ONLY" python3 - "$STATE" "$TASK" "$STATUS" "$(val out "$OUT")" "$(val scope "$SCOPE_JSON")" "$(val open "$OPEN_JSON")" "$PARTIAL_OK" "$FOLLOW_UP" <<'PY' || echo "settle.sh: WARNING could not update state" >&2
 import json, sys, time, os
 state, task, status, out, scope, open_items, partial_ok, follow_up = sys.argv[1:9]
 out, scope, open_items = (open(p, encoding="utf-8").read() for p in (out, scope, open_items))
@@ -334,9 +342,12 @@ if patch["verify"]["not_done"] or patch["verify"]["worker_questions"] or patch["
 orch_state.upsert(state, patch)
 if status == "settled":
     orch_state.record_verified(state, task)
-    line = orch_state.verify_next_line(orch_state.load(state), task)
-    if line:
+try:  # the next step is advice: a failure here never costs the status that was just written
+    for line in orch_state.settle_next_lines(orch_state.load(state), state, task, os.environ["ORCH_HERE"],
+                                             open_only=os.environ.get("OPEN_ONLY") == "1"):
         print("settle.sh: " + line, file=sys.stderr)
+except Exception as e:
+    print("settle.sh: WARNING could not work out the next step (%s)" % e, file=sys.stderr)
 PY
 printf '%s\n' "$OUT"
 if [ -n "$TERM_H" ] && [ -n "$BASE" ]; then

@@ -11,8 +11,8 @@ import os
 import unittest
 
 from test_checklist_gate import PY, SCRIPTS, rd, rj, sh, wj, wr
-from test_dispatch_context_guards import OLD
-from test_prose_checks import ProseBase
+from test_dispatch_context_guards import OLD, seed_entry
+from test_prose_checks import ProseBase, orch_state
 
 ST = os.path.join(SCRIPTS, "orch_state.py")
 
@@ -206,6 +206,158 @@ class TestReportAndStats(VerifyBase):
         self.assertEqual((v["changedCode"], v["verified"], v["waived"], v["notVerified"]), (2, 1, 0, 1))
         self.assertEqual(v["verifiedByAgent"], {"claude": 1})
         self.assertEqual((v["verifyTasks"], v["verifyTasksFailed"]), (1, 0))
+
+
+def next_lines(result, script="settle.sh"):
+    return [l for l in result.stderr.splitlines() if l.startswith(script + ": NEXT ")]
+
+
+class TestSettlePrintsTheNextStep(VerifyBase):
+    def fail_gate(self, *extra):
+        """Dispatch one Task and settle it with no checklist item marked. Returns (task id, settle result)."""
+        task = self.ok(self.to("term_w1", *extra))["taskId"]
+        self.set_fields(task, started=OLD)
+        return task, self.settle_task(task)
+
+    def test_a_failed_gate_prints_the_one_retry_and_the_printed_flags_dispatch(self):
+        task, s = self.fail_gate()
+        self.assertEqual(s.returncode, 2, s.stdout + s.stderr)
+        (line,) = next_lines(s)
+        for want in ("--attempt 2 --retry-of " + task, '--title "fix app (retry)"', '--ownership "src/app.py"',
+                     "Previous attempt failed", "not the worker's"):
+            self.assertIn(want, line)
+        retry = self.to("term_w1", "--title", "fix app (retry)", "--attempt", "2", "--retry-of", task)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+
+    def test_a_failed_retry_says_that_the_task_stops(self):
+        task, _ = self.fail_gate()
+        retry = self.ok(self.to("term_w1", "--title", "fix app (retry)", "--attempt", "2", "--retry-of", task))["taskId"]
+        self.set_fields(retry, started=OLD)
+        (line,) = next_lines(self.settle_task(retry))
+        self.assertIn("second failure of " + task, line)
+        self.assertIn("the Task stops", line)
+        self.assertNotIn("--attempt 2", line)
+
+    def test_open_items_print_the_rerun_and_no_retry(self):
+        task = self.ok(self.to("term_w1"))["taskId"]
+        self.set_fields(task, started=OLD)
+        self.mark_all(task)
+        wj(self.entry(task)["report"], {"summary": "Done.", "steps": [], "notDone": ["the export"], "questions": []})
+        s = self.settle_task(task)
+        self.assertEqual(s.returncode, 2, s.stdout + s.stderr)
+        (line,) = next_lines(s)
+        for want in ("--accept-partial", "--follow-up", "--task " + task, "tell the user"):
+            self.assertIn(want, line)
+        self.assertNotIn("--retry-of", line)
+
+    def test_the_last_settle_of_a_request_prints_its_close_command(self):
+        task, s = self.build()
+        self.request_for(task)
+        self.assertNotIn("request-close", s.stderr)
+        _, s = self.verify(task)
+        line = next(l for l in next_lines(s) if "request-close" in l)
+        self.assertIn("request-close %s r1 --done" % self.state, line)
+        self.assertEqual(self.close().returncode, 0)
+
+    def test_a_settled_plan_task_does_not_print_the_close_command(self):
+        self.request_for()
+        task = self.ok(self.to("term_w4", "--title", "plan-the-app", "--ownership", "plans/app/",
+                               "--request", "r1"))["taskId"]
+        self.set_fields(task, started=OLD)
+        self.mark_all(task)
+        s = self.settle_task(task)
+        self.assertEqual(s.returncode, 0, s.stdout + s.stderr)
+        self.assertNotIn("request-close", s.stderr)
+
+    def test_a_finding_of_a_verify_task_prints_the_retry_of_the_checked_task(self):
+        task, _ = self.build()
+        v = self.ok(self.to("term_w2", "--title", "verify-fix-app", "--deps", json.dumps([task])))["taskId"]
+        self.set_fields(v, started=OLD)
+        self.mark_all(v)
+        wj(self.entry(v)["report"], {"summary": "Checked.", "steps": [], "notDone": ["the button saves nothing"],
+                                     "questions": []})
+        s = self.settle_task(v)
+        self.assertEqual(s.returncode, 2, s.stdout + s.stderr)
+        (line,) = next_lines(s)
+        for want in ("--attempt 2 --retry-of " + task, '--ownership "src/app.py"', "Previous attempt missed",
+                     "Do not settle a finding with --accept-partial"):
+            self.assertIn(want, line)
+        self.assertNotIn("--follow-up", line)
+        self.assertNotIn("verified_by", self.entry(task))
+
+    def test_a_finding_against_a_retry_says_that_the_task_stops(self):
+        first = {"task_id": "t1", "status": "verify_failed", "task_title": "fix app", "ownership": "src/app.py"}
+        retry = dict(first, task_id="t2", status="settled", changes_code=True, retry_of="t1")
+        check = {"task_id": "t3", "status": "verify_failed", "task_title": "verify-fix-app", "deps": ["t2"]}
+        (line,) = orch_state.settle_next_lines({"dispatches": [first, retry, check]}, "s.json", "t3", open_only=True)
+        self.assertIn("t2 is already a retry, so it stops", line)
+        self.assertNotIn("--attempt 2", line)
+
+    def test_a_request_with_a_task_that_still_needs_a_verify_gets_no_close_command(self):
+        task, _ = self.build()
+        self.request_for(task)
+        s = self.settle_task(task)
+        self.assertTrue(next_lines(s))  # the verify Task is the next step
+        self.assertNotIn("request-close", s.stderr)
+
+    def test_no_open_task_after_a_code_change_prints_the_regression_task(self):
+        task, s = self.build()
+        self.assertNotIn("verify-regression", s.stderr)  # its verify Task comes first
+        _, s = self.verify(task)
+        line = next(l for l in next_lines(s) if "verify-regression-" in l)
+        self.assertIn("claude-2", line)
+        self.assertIn("--no-request", line)
+
+    def test_the_regression_task_is_not_asked_for_twice_or_for_a_plan(self):
+        _, s = self.build("plans/note.md", "a plan\n")
+        self.assertEqual(next_lines(s), [])
+        code = {"task_id": "t1", "status": "settled", "changes_code": True, "verified_by": {"task": "t2"},
+                "task_title": "fix app"}
+        check = {"task_id": "t2", "status": "settled", "task_title": "verify-fix-app", "deps": ["t1"]}
+        regress = {"task_id": "t3", "status": "settled", "task_title": "verify-regression-run-1"}
+        lines = orch_state.settle_next_lines({"dispatches": [code, check]}, "s.json", "t2")
+        self.assertTrue([l for l in lines if "verify-regression-" in l], lines)
+        for last in ("t2", "t3"):
+            self.assertEqual(orch_state.settle_next_lines({"dispatches": [code, check, regress]}, "s.json", last), [])
+        running = dict(code, task_id="t4", status="active")
+        self.assertEqual(orch_state.settle_next_lines({"dispatches": [code, check, running]}, "s.json", "t2"), [])
+
+    def test_a_claude_worker_at_the_context_cap_prints_fresh_worker(self):
+        with open(os.path.join(SCRIPTS, "dispatch.sh"), encoding="utf-8") as f:
+            self.assertIn("\nHARD_CTX=%d " % orch_state.CONTEXT_TASK_CAP, f.read())  # one number in both scripts
+        self.seed(*[seed_entry("old_%d" % i, "term_w1", "settled") for i in range(orch_state.CONTEXT_TASK_CAP - 2)])
+        _, s = self.build("plans/a.md", "a\n")
+        self.assertNotIn("fresh-worker.sh", s.stderr)
+        _, s = self.build("plans/b.md", "b\n")
+        (line,) = next_lines(s)
+        self.assertIn("fresh-worker.sh --terminal term_w1 --state " + self.state, line)
+        self.assertIn("claude-1", line)
+
+    def test_a_codex_worker_has_no_context_cap(self):
+        st = {"roster": [{"handle": "term_w4", "agent": "codex"}],
+              "dispatches": [seed_entry("t%d" % i, "term_w4", "settled") for i in range(9)]}
+        self.assertEqual(orch_state.settle_next_lines(st, "s.json", "t8"), [])
+
+
+class TestDispatchPrintsTheNextStep(VerifyBase):
+    def test_a_sent_task_prints_the_background_wait_and_its_settle_line(self):
+        r = self.to("term_w1")
+        out = self.ok(r)  # stdout still ends with the one JSON object
+        (line,) = next_lines(r, "dispatch.sh")
+        for want in ("orchestration check --wait", "run_in_background", "--terminal term_self",
+                     "settle.sh --from term_self --task " + out["taskId"], out["dispatchId"]):
+            self.assertIn(want, line)
+
+    def test_a_dry_run_and_a_refused_task_print_no_wait(self):
+        self.assertEqual(next_lines(self.to("term_w1", "--dry-run"), "dispatch.sh"), [])
+        self.assertEqual(next_lines(self.to("term_w2"), "dispatch.sh"), [])  # the evaluator takes no build Task
+
+    def test_a_full_context_prints_fresh_worker_as_the_next_step(self):
+        self.seed(*[seed_entry("old_%d" % i, "term_w1", "settled") for i in range(orch_state.CONTEXT_TASK_CAP)])
+        r = self.to("term_w1")
+        self.assertEqual(r.returncode, 8, r.stderr)
+        (line,) = next_lines(r, "dispatch.sh")
+        self.assertIn("fresh-worker.sh --terminal term_w1 --state " + self.state, line)
 
 
 if __name__ == "__main__":

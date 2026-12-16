@@ -67,6 +67,8 @@
 # A Task whose state entry is already "active" (brief sent) is not sent twice: exit 3, unless
 # --resend (for example after the worker's /clear lost the brief).
 # The output JSON's "settle" is the skill's own settle.sh, the script that closes the Task later.
+# Next step: after the send, stderr gets "dispatch.sh: NEXT ..." with the background check --wait command and the
+# settle.sh line of this Task. Exit 8 prints "dispatch.sh: NEXT ..." with the fresh-worker.sh command.
 # Model: the entry records the model and effort that roster[] holds for the --to worker (orch_state.py
 # roster-set writes them). Any worker takes any build Task: the model decides nothing here. A worker with no
 # model in roster[] gets an entry without one, and a --resend keeps what the entry already holds.
@@ -157,7 +159,7 @@ ${2:-}"; REQ_GIVEN=1; shift; [ $# -eq 0 ] || shift ;;
     --no-commit) NO_COMMIT=1; shift ;;
     --send-busy) SEND_BUSY="${2:-}"; SEND_BUSY_GIVEN=1; shift 2 ;;
     --method) METHOD="${2:-}"; METHOD_GIVEN=1; shift 2 ;;
-    -h|--help) sed -n '2,109p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,111p' "$0"; exit 0 ;;
     --tier|--tier-override|--frontier-accepted|--accept-gate-change|--keep-context|--max-per-context)
       die "$1 was removed in 1.0.58: drop the flag" ;;
     --allow-overlap)
@@ -306,7 +308,8 @@ case "$W_AGENT" in
   claude*)
     CTX_N="$(python3 "$ST" tasks-since-reset "$STATE" "$TO" ${EXCLUDE[@]+"${EXCLUDE[@]}"})"
     if [ "${CTX_N:-0}" -ge "$HARD_CTX" ]; then
-      echo "dispatch.sh: worker $AGENT_TITLE ($TO) already took $CTX_N Tasks since its last context reset (hard cap $HARD_CTX); nothing created. No flag lifts the cap. Give it a fresh context first: bash $HERE/fresh-worker.sh --terminal $TO --state $STATE" >&2
+      echo "dispatch.sh: worker $AGENT_TITLE ($TO) already took $CTX_N Tasks since its last context reset (hard cap $HARD_CTX); nothing created. No flag lifts the cap." >&2
+      echo "dispatch.sh: NEXT give $AGENT_TITLE a fresh context, then dispatch again: bash $HERE/fresh-worker.sh --terminal $TO --state $STATE" >&2
       exit 8
     fi ;;
 esac
@@ -562,3 +565,4 @@ upsert "{\"task_id\": $(jstr "$TASK"), \"status\": \"active\", \"title\": $(jstr
 [ "$METHOD_GIVEN" = 0 ] || upsert "{\"task_id\": $(jstr "$TASK"), \"method\": $(jstr "$METHOD")}"
 python3 -c 'import json,sys; print(json.dumps(dict(zip(["ok","taskId","dispatchId","terminal","specHash","checklist","report","brief","state","settle"],[True]+sys.argv[1:]))))' \
   "$TASK" "$DISPATCH" "$TO" "$SPEC_HASH" "$CHECKLIST" "$REPORT" "$BRIEF" "$STATE" "$HERE/settle.sh"
+echo "dispatch.sh: NEXT wait for worker_done, in Claude Code as a background command (run_in_background): $ORCA orchestration check --wait --types \"worker_done,escalation,question\" --timeout-ms 540000 --terminal $SELF. On worker_done for $DISPATCH: bash $HERE/settle.sh --from $SELF --task $TASK" >&2
