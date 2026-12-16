@@ -1,9 +1,9 @@
 """Rules that used to live only in the skill's markdown, now checks in the scripts.
 
-Covers the worker-contract version, open-agents.sh --state, a worker without a model in the tier guard,
+Covers the worker-contract version, open-agents.sh --state, a worker without a model,
 the human-review list in settle.sh, verify and plan routing, the brief's branch and git lines, retry
-hygiene, --keep-context, mark-item.py's progress note, orch_state.py report, the family table as data,
-fresh-worker.sh and the tier table, --change, and the one lookup of the Orca executable.
+hygiene, mark-item.py's progress note, orch_state.py report, the family table as data,
+fresh-worker.sh, --change, and the one lookup of the Orca executable.
 Orca is replaced by fake CLIs.
 
 Run:  python3 -m unittest discover -s tests -p test_prose_checks.py
@@ -43,8 +43,6 @@ def executable(path, text):
 class ProseBase(base.DispatchBase):
     """Three Claude workers with a model and one Codex planner, and a dispatch helper."""
 
-    TIERS = {"term_w3": "heavy"}
-
     def setUp(self):
         super().setUp()
         self.write_spec(3)
@@ -58,11 +56,10 @@ class ProseBase(base.DispatchBase):
         wj(self.state, st)
 
     def to(self, handle, *extra, env=None):
-        tier = () if "--tier" in extra else ("--tier", self.TIERS.get(handle, "standard"))
         return sh(["bash", os.path.join(SCRIPTS, "dispatch.sh"), "--from", "term_self", "--orca", self.orca,
                    "--to", handle, "--title", "fix app", "--spec-file", self.spec, "--goal", "fix it",
                    "--change", "edit a", "--ownership", "src/app.py", "--acceptance", "true",
-                   "--protected", "tests/", *tier, *extra], self.repo, {**self.env, **(env or {})})
+                   "--protected", "tests/", *extra], self.repo, {**self.env, **(env or {})})
 
     def ok(self, r):
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -174,7 +171,7 @@ class TestOpenAgentsState(ProseBase):
         self.assertEqual(rows["term_new2"].get("model"), "unknown")  # not Claude, opened without @model
         self.assertIn("term_w1", rows)  # the workers that were there stay
 
-    def test_another_agent_without_a_model_can_take_a_task_and_claude_still_needs_one(self):
+    def test_another_agent_gets_model_unknown_and_claude_gets_none_and_both_take_a_task(self):
         r = self.open_agents("--open", "claude,codex", "--next", "5", "--state", self.state)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         rows = {x["handle"]: x for x in rj(self.state)["roster"]}
@@ -182,9 +179,8 @@ class TestOpenAgentsState(ProseBase):
         self.assertEqual(rows["term_new2"].get("model"), "unknown")
         os.remove(self.log)
         self.ok(self.to("term_new2", "--ownership", "src/n.py"))
-        r = self.to("term_new1", "--ownership", "src/m.py")
-        self.assertEqual(r.returncode, 5, r.stderr)
-        self.assertIn("roster-set", r.stderr)
+        self.ok(self.to("term_new1", "--ownership", "src/m.py"))
+        self.assertNotIn("model", self.entries()[-1])
 
     def test_a_missing_state_file_stops_before_anything_opens(self):
         r = self.open_agents("--open", "claude", "--state", os.path.join(self.tmp, "nope.json"))
@@ -224,33 +220,26 @@ class TestOnNamesWorkersWithoutAModel(OnBase):
         self.assertEqual(self.model_lines(self.ok()), [])
 
 
-# ---- a worker with no model does not pass the tier guard as standard ----------------------------
+# ---- the entry records the worker's model and effort only when roster[] holds them ---------------
 class TestWorkerWithoutModel(ProseBase):
-    def test_a_handle_missing_from_the_roster_is_refused(self):
-        r = self.to("term_zz")
-        self.assertEqual(r.returncode, 5, r.stderr)
-        for want in ("term_zz", "on.sh", "roster-set", "--model", "--tier-override"):
-            self.assertIn(want, r.stderr)
-        self.assertEqual(self.entries(), [])
-        self.assertFalse(os.path.exists(self.log))
+    def test_a_handle_missing_from_the_roster_gets_an_entry_without_a_model(self):
+        self.ok(self.to("term_zz"))
+        e = self.entries()[0]
+        for key in ("model", "effort", "tier"):
+            self.assertNotIn(key, e)
 
-    def test_a_roster_worker_without_a_model_is_refused(self):
+    def test_a_roster_worker_without_a_model_gets_an_entry_without_a_model(self):
         st = rj(self.state)
         st["roster"].append({"handle": "term_w5", "agent": "claude", "title": "claude-5"})
         wj(self.state, st)
-        r = self.to("term_w5")
-        self.assertEqual(r.returncode, 5, r.stderr)
-        self.assertIn("roster-set", r.stderr)
-        self.assertEqual(self.entries(), [])
+        self.ok(self.to("term_w5"))
+        self.assertNotIn("model", self.entries()[0])
 
-    def test_an_override_lets_it_through_and_is_recorded(self):
-        self.ok(self.to("term_zz", "--tier-override", "opened by hand, model not known"))
-        self.assertEqual(self.entries()[0]["tier_override"], "opened by hand, model not known")
-
-    def test_a_recorded_unknown_model_counts_as_standard(self):
+    def test_a_recorded_unknown_model_is_written_to_the_entry(self):
         self.ok(self.to("term_w4", "--title", "plan-x", "--ownership", "plans/x/outcome.md"))
+        self.assertEqual(self.entries()[0]["model"], "unknown")
 
-    def test_a_resend_reuses_the_model_effort_and_tier_its_entry_recorded(self):
+    def test_a_resend_keeps_the_model_and_effort_its_entry_recorded(self):
         task = self.ok(self.to("term_w1"))["taskId"]
         st = rj(self.state)
         for k in ("model", "effort"):
@@ -258,13 +247,13 @@ class TestWorkerWithoutModel(ProseBase):
         wj(self.state, st)
         r = self.to("term_w1", "--task", task, "--resend")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("WARNING", r.stderr)
-        self.assertIn("roster-set", r.stderr)
         e = next(d for d in self.entries() if d["task_id"] == task)
-        self.assertEqual((e["model"], e["effort"], e["tier"]), ("sonnet", "medium", "standard"))
-        self.set_fields(task, model=None)  # an entry written while the roster had no model: its tier still counts
+        self.assertEqual((e["model"], e["effort"]), ("sonnet", "medium"))
+        self.assertNotIn("tier", e)
+        self.set_fields(task, model=None)  # an entry written while the roster had no model
         self.ok(self.to("term_w1", "--task", task, "--resend"))
-        self.assertEqual(next(d for d in self.entries() if d["task_id"] == task)["tier"], "standard")
+        e = next(d for d in self.entries() if d["task_id"] == task)
+        self.assertEqual((e.get("model"), e["effort"]), (None, "medium"))
 
 
 # ---- settle.sh shows the files a person must look at --------------------------------------------
@@ -416,16 +405,6 @@ class TestPathSpellings(ProseBase):
         self.assertEqual(self.retry_check("./app/(marketing)/page.tsx", "app/(marketing)/page.tsx").returncode, 0)
         self.assertEqual(self.retry_check("app/page.tsx", "app/(marketing)/page.tsx").returncode, 2)
 
-    def test_keep_context_meets_a_glob_by_its_fixed_part(self):
-        for prev, own in (("src/**/*.py", "src/app.py"), ("src/app.py", "./src/app.py"), ("src/lib/**", "src/lib/")):
-            self.seed({"task_id": "t_prev", "terminal": "term_w1", "status": "settled", "started": OLD,
-                       "ownership": prev})
-            r = sh([PY, ST, "keep-context-check", self.state, "term_w1", "--own", own], self.tmp)
-            self.assertEqual(r.returncode, 0, (prev, own, r.stderr))
-            st = rj(self.state)
-            st["dispatches"] = []
-            wj(self.state, st)
-
     def test_a_plan_task_spelled_another_way_still_lies_under_plans(self):
         for own in ("./plans/x/outcome.md", "plans/x/outcome.md (new file)"):
             r = self.to("term_w4", "--title", "plan-x", "--ownership", own, "--dry-run")
@@ -461,8 +440,8 @@ class TestBriefGitLines(ProseBase):
     def test_the_method_line_stays_last(self):
         self.assertTrue(self.brief("--family", "pstack")[-1].startswith("Method skills you may invoke:"))
 
-    def test_a_light_task_names_no_method_skill(self):
-        lines = self.brief("--family", "pstack", "--tier", "light", "--tier-override", "a one-line change")
+    def test_method_none_names_no_method_skill(self):
+        lines = self.brief("--family", "pstack", "--method", "none")
         self.assertTrue(lines[-1].startswith("Method: work directly"), lines[-1])
         self.assertFalse([ln for ln in lines if "Method skills you may invoke" in ln or "/pstack:" in ln or "/poteto-mode" in ln])
 
@@ -497,11 +476,16 @@ class TestBriefGitLines(ProseBase):
         self.assertIn("--method", r.stderr)
         self.assertEqual(self.entries(), [])
 
-    def test_a_light_task_that_owns_only_plans_gets_the_subagent_note(self):
-        r = self.to("term_w1", "--tier", "light", "--tier-override", "an operation", "--ownership", "plans/ops/**")
+    def test_a_task_that_owns_only_plans_gets_the_subagent_note(self):
+        r = self.to("term_w1", "--ownership", "plans/ops/**")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("local-task", r.stderr)
-        r = self.to("term_w2", "--tier", "light", "--tier-override", "a one-line change")
+        r = self.to("term_w2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("local-task", r.stderr)
+        # a plan- Task owns only plans/ paths by rule: no note for it
+        r = self.to("term_w4", "--title", "plan-x", "--ownership", "plans/x/outcome.md")
+        self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("local-task", r.stderr)
 
 
@@ -575,27 +559,6 @@ class TestResendKeepsDeps(ProseBase):
         a = self.ok(self.to("term_w1", "--deps", '["task_base"]'))["taskId"]
         self.ok(self.to("term_w1", "--task", a, "--resend", "--deps", '["task_other"]'))
         self.assertEqual(next(d for d in self.entries() if d["task_id"] == a)["deps"], ["task_base"])
-
-
-# ---- --keep-context only for a Task on the same files -------------------------------------------
-class TestKeepContextOwnership(ProseBase):
-    def test_keep_context_needs_a_path_shared_with_the_previous_task(self):
-        self.seed({"task_id": "t_prev", "terminal": "term_w1", "status": "settled", "started": OLD,
-                   "agent": "claude", "ownership": "docs/"})
-        r = self.to("term_w1", "--keep-context", "continues the docs work")
-        self.assertEqual(r.returncode, 8, r.stderr)
-        for want in ("t_prev", "docs/", "src/app.py", "fresh-worker.sh"):
-            self.assertIn(want, r.stderr)
-        self.assertFalse(os.path.exists(self.log))
-        self.ok(self.to("term_w1", "--keep-context", "continues the docs work", "--ownership", "docs/guide.md"))
-        self.assertEqual(self.entries()[-1]["keep_context"], "continues the docs work")
-
-    def test_after_a_context_reset_there_is_nothing_to_continue(self):
-        self.seed({"task_id": "t_prev", "terminal": "term_w1", "status": "settled", "started": OLD,
-                   "agent": "claude", "ownership": "docs/"})
-        r = sh([PY, ST, "context-reset", self.state, "term_w1"], self.tmp)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.ok(self.to("term_w1", "--keep-context", "the first Task of the new context"))
 
 
 # ---- mark-item.py posts the step as a progress note ---------------------------------------------
@@ -683,20 +646,20 @@ class TestRunReport(unittest.TestCase):
     def test_the_report_holds_every_part(self):
         out = self.report()
         rows = [ln for ln in out.splitlines() if re.search(r"\bt[1-5]\b", ln) and "|" in ln]
-        for task, words in (("t1", ("fix app", "claude-1", "standard", "settled")),
-                            ("t3", ("add export", "claude-3", "heavy", "2", "settled")),
+        self.assertNotIn("| tier |", out)
+        for task, words in (("t1", ("fix app", "claude-1", "settled")),
+                            ("t3", ("add export", "claude-3", "2", "settled")),
                             ("t4", ("drop import", "codex-4", "abandoned"))):
             row = next(ln for ln in rows if re.search(rf"\b{task}\b", ln))
             for w in words:
                 self.assertIn(w, row)
         first = next(ln for ln in out.splitlines() if ln.lower().startswith("first-attempt"))
-        self.assertIn("standard 1/1", first)
-        self.assertIn("heavy 0/1", first)
-        for want in ("no opus idle", "the evaluator is busy", "the helper the spec named", "the second tab comes later",
+        self.assertEqual(first, "First-attempt passes: 1/2")
+        for want in ("the evaluator is busy", "the helper the spec named", "the second tab comes later",
                      "user dropped it", "bỏ đi", "r1", "Billing tab, Save", "r2", "only the first tab", "q1",
                      "Which tab first?"):
             self.assertIn(want, out)
-        for absent in ("r3", "q2", "Old question"):
+        for absent in ("r3", "q2", "Old question", "standard", "heavy", "no opus idle"):  # an old entry's tier keys
             self.assertNotIn(absent, out)
         self.assertTrue([ln for ln in out.splitlines() if "verify-regression-" in ln])
         self.assertTrue([ln for ln in out.splitlines() if ln.startswith("reflect")])
@@ -731,11 +694,23 @@ class TestFamilyTableIsData(unittest.TestCase):
             text = rd(os.path.join(pane, ".orca", "worker-contract.md"))
             self.assertIn("Skill family: `ak`", text)
             self.assertIn("/ak-cook", text)
+            for family in ("ce", "superpowers"):
+                r = sh(["bash", os.path.join(skill, "scripts", "install-worker-contract.sh"), "--pane", pane,
+                        "--skill", skill, "--family", family, "--orca", "orca"], tmp, {"CLAUDE_CONFIG_DIR": tmp})
+                self.assertEqual(r.returncode, 2, family)
+                self.assertIn("ak|pstack|none", r.stderr)
+            r = sh(["bash", os.path.join(skill, "scripts", "install-worker-contract.sh"), "--pane", pane,
+                    "--skill", skill, "--family", "none", "--orca", "orca"], tmp, {"CLAUDE_CONFIG_DIR": tmp})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            text = rd(os.path.join(pane, ".orca", "worker-contract.md"))
+            self.assertIn("Skill family: `none`", text)
+            self.assertIn("plans/handoffs/session-handoff-", text)  # the none row carries its own Context cell
+            self.assertNotIn("Same as", text)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
 
-# ---- fresh-worker.sh only for Claude, and the tier table matches the code ----------------------
+# ---- fresh-worker.sh only for Claude ------------------------------------------------------------
 class TestFreshWorkerClaudeOnly(ProseBase):
     def test_a_worker_that_is_not_claude_is_refused(self):
         for extra in ((), ("--dry-run",)):
@@ -745,24 +720,6 @@ class TestFreshWorkerClaudeOnly(ProseBase):
             self.assertIn("codex", r.stderr)
             self.assertIn("not Claude", r.stderr)
         self.assertFalse(os.path.exists(self.log))
-
-
-class TestTierTableMatchesTheCode(unittest.TestCase):
-    def test_every_claude_model_of_the_tier_table_maps_to_its_tier(self):
-        text = rd(os.path.join(SKILL, "references", "model-routing.md"))
-        section = text.split("\n## Tiers", 1)[1].split("\n## ", 1)[0]
-        lines = section.splitlines()
-        header = [c.strip() for c in next(ln for ln in lines if ln.startswith("| Tier")).strip().strip("|").split("|")]
-        col = header.index("Claude worker")
-        rows = [ln for ln in lines if ln.startswith("| `")]
-        self.assertGreaterEqual(len(rows), 4, section)
-        for row in rows:
-            cells = [c.strip() for c in row.strip().strip("|").split("|")]
-            tier = re.match(r"`(\w+)`", cells[0]).group(1)
-            models = re.findall(r"`([^`]+)`", cells[col])
-            self.assertTrue(models, row)
-            for m in models:
-                self.assertEqual(orch_state.model_tier(m), tier, f"{m} in the {tier} row of model-routing.md")
 
 
 # ---- --change never carries the worker contract or the Method line -----------------------------

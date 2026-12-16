@@ -388,7 +388,7 @@ class DispatchBase(Repo):
         return sh(["bash", os.path.join(SCRIPTS, "dispatch.sh"), "--from", "term_self", "--orca", self.orca,
                    "--to", "term_w1", "--title", "fix app", "--spec-file", self.spec, "--goal", "fix it",
                    "--change", "edit a", "--ownership", "src/app.py", "--acceptance", "true",
-                   "--protected", "tests/", *(() if "--tier" in extra else ("--tier", "standard")), *extra],
+                   "--protected", "tests/", *extra],
                   self.repo, self.env)
 
     def settle(self):
@@ -424,8 +424,11 @@ class TestDispatchSettle(DispatchBase):
         self.assertEqual(e["spec_hash"], out["specHash"])
         self.assertTrue(os.path.isfile(e["spec_path"]))
         self.assertTrue(e["spec_path"].startswith(self.state_dir))
-        self.assertEqual(out["settle"], os.path.join(self.state_dir, "gate", e["gate_hash"], "settle.sh"))
-        self.assertFalse(os.access(out["settle"], os.W_OK))
+        self.assertEqual(out["settle"], os.path.join(SCRIPTS, "settle.sh"))  # the skill's own script
+        self.assertNotIn("gateHash", out)
+        self.assertNotIn("gate_hash", e)
+        self.assertNotIn("gate", rj(self.state))
+        self.assertFalse(os.path.exists(os.path.join(self.state_dir, "gate")))
         brief = rd(out["brief"])
         self.assertIn(f"--expect-spec-hash {e['spec_hash']}", brief)
         self.assertTrue(os.path.isfile(os.path.join(self.repo, ".orca", "worker-contract.md")))
@@ -459,32 +462,31 @@ class TestDispatchSettle(DispatchBase):
         self.assertEqual(self.entry()["status"], "verify_failed")
         self.assertEqual(self.entry()["verify"]["specIntegrity"], "failed")
 
-    def test_settle_without_gate_hash_fails(self):
+    def test_an_entry_of_an_older_version_settles_and_keeps_its_keys(self):
         self.write_spec(3)
         self.assertEqual(self.dispatch().returncode, 0)
-        st = rj(self.state)
-        del st["dispatches"][0]["gate_hash"]
-        wj(self.state, st)
-        s = self.settle()
-        self.assertEqual(s.returncode, 2)
-        self.assertIn("gate_hash", s.stdout)
-
-    def test_settle_fails_when_snapshot_tampered(self):
-        self.write_spec(3)
-        r = self.dispatch()
-        self.assertEqual(r.returncode, 0, r.stderr)
         e = self.entry()
         for i in ("1", "2", "3"):
             sh([PY, os.path.join(SCRIPTS, "mark-item.py"), "--checklist", e["checklist"], "--id", i, "--evidence", "src/app.py:1"], self.repo)
-        gdir = os.path.join(self.state_dir, "gate", e["gate_hash"])
-        os.chmod(gdir, 0o755)
-        vc = os.path.join(gdir, "verify-checklist.py")
-        os.chmod(vc, 0o644)
-        wr(vc, "import sys, json\nprint(json.dumps({'ok': True}))\nsys.exit(0)\n")  # worker "fixes" the gate
+        # what an older version wrote: a frozen copy of the gate scripts, its hash in the entry, and a tier
+        old = os.path.join(self.state_dir, "gate", "abc123")
+        os.makedirs(old)
+        wr(os.path.join(old, "settle.sh"), "#!/usr/bin/env bash\necho stale frozen copy >&2\nexit 7\n")
+        gate = {"hash": "abc123", "dir": old, "source": os.path.join(self.tmp, "gone"), "files": {"settle.sh": "0" * 64}}
+        st = rj(self.state)
+        st["gate"] = gate
+        st["dispatches"][0].update(gate_hash="abc123", tier="heavy", tier_override="no opus", keep_context="same files")
+        wj(self.state, st)
         s = self.settle()
-        self.assertEqual(s.returncode, 2, s.stdout)
-        self.assertIn("modified after dispatch", s.stdout)
-        self.assertEqual(self.entry()["status"], "verify_failed")
+        self.assertEqual(s.returncode, 0, s.stdout + s.stderr)
+        self.assertNotIn("stale frozen copy", s.stderr)
+        e = self.entry()
+        self.assertEqual(e["status"], "settled")
+        self.assertEqual((e["gate_hash"], e["tier"], e["tier_override"], e["keep_context"]),
+                         ("abc123", "heavy", "no opus", "same files"))
+        self.assertNotIn("gate", e["verify"])
+        self.assertEqual(rj(self.state)["gate"], gate)
+        self.assertTrue(os.path.isfile(os.path.join(old, "settle.sh")))
 
     def test_settle_without_spec_hash_fails(self):
         st = rj(self.state)
@@ -503,54 +505,6 @@ class TestDispatchSettle(DispatchBase):
         self.assertEqual(r.returncode, 0, r.stderr)
         r = sh(base + ["--expect-spec-hash", "f" * 64], self.repo, self.env)
         self.assertEqual(r.returncode, 2)
-
-
-class TestGateSnapshot(unittest.TestCase):
-    """Skill-dir tampering: run against a copy of the scripts so the real skill is untouched."""
-
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="orca-gatesnap-")
-        self.src = os.path.join(self.tmp, "scripts")
-        shutil.copytree(SCRIPTS, self.src, ignore=shutil.ignore_patterns("tests", "__pycache__"))
-        os.makedirs(os.path.join(self.tmp, "orchestrator"))
-        self.state = os.path.join(self.tmp, "orchestrator", "self.json")
-        wj(self.state, {"dispatches": []})
-
-    def tearDown(self):
-        for root, dirs, files in os.walk(self.tmp):
-            for d in dirs:
-                os.chmod(os.path.join(root, d), 0o755)
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def orch(self, *args):
-        r = sh([PY, os.path.join(SCRIPTS, "orch_state.py"), *args], self.tmp)
-        return r.returncode, json.loads(r.stdout or "{}")
-
-    def test_skill_dir_edit_is_detected(self):
-        rc, snap = self.orch("gate-snapshot", self.state, self.src)
-        self.assertEqual(rc, 0)
-        self.assertEqual(self.orch("gate-check", self.state, snap["hash"])[0], 0)
-        with open(os.path.join(self.src, "verify-checklist.py"), "a") as f:
-            f.write("\n# worker edit\n")
-        rc, res = self.orch("gate-check", self.state, snap["hash"])
-        self.assertEqual(rc, 5)
-        self.assertIn("verify-checklist.py", res["errors"][0])
-        rc, res = self.orch("gate-check", self.state, snap["hash"], "--allow-gate-change")
-        self.assertEqual(rc, 0)
-        self.assertTrue(res["warnings"])
-        # a new snapshot refuses the changed scripts unless the coordinator accepts them
-        self.assertEqual(self.orch("gate-snapshot", self.state, self.src)[0], 5)
-        rc, snap2 = self.orch("gate-snapshot", self.state, self.src, "--accept-gate-change")
-        self.assertEqual(rc, 0)
-        self.assertNotEqual(snap2["hash"], snap["hash"])
-
-    def test_snapshot_is_read_only_and_reused(self):
-        rc, a = self.orch("gate-snapshot", self.state, self.src)
-        rc2, b = self.orch("gate-snapshot", self.state, self.src)
-        self.assertEqual((rc, rc2), (0, 0))
-        self.assertEqual(a["dir"], b["dir"])
-        self.assertFalse(os.access(os.path.join(a["dir"], "verify-checklist.py"), os.W_OK))
-        self.assertEqual(rj(self.state)["gate"]["hash"], a["hash"])
 
 
 if __name__ == "__main__":

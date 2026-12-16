@@ -4,7 +4,7 @@
 # Usage:
 #   settle.sh --task <task id> [--from <self handle> | --state <state file>] [--rename-back]
 #             [--allow-protected <path>]... [--no-acceptance] [--no-report] [--orca <exe>]
-#             [--allow-gate-change] [--accept-scope "<reason>"]
+#             [--accept-scope "<reason>"]
 #             [--accept-partial "<reason>"] [--follow-up <task id>]
 #
 # Reads dispatches[] entry <task id> from ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/<self>.json,
@@ -13,13 +13,9 @@
 # then sets the entry's status to "settled" (gate passed) or "verify_failed", settled time and a verify summary
 # (errors, warnings, unverifiedItems). A missing spec_hash in the entry is a failure, never a skip.
 # --rename-back renames the worker tab back to entry.base_title (its roster title).
-# Gate integrity: the entry's gate_hash names the frozen copy <state dir>/gate/<hash>/ made by
-# dispatch.sh. Run THAT copy (dispatch.sh prints its path as "settle"); this script re-executes
-# itself from there when started from the skill dir. Before verifying it checks that the copy
-# still matches its hash and that the skill dir's gate scripts (which the worker's orca-done.sh
-# ran) equal the copy; either difference fails the Task (--allow-gate-change turns the second
-# into a warning when you changed the skill yourself). A missing gate_hash is a failure.
-# Scope: after a passed gate it runs scope-check.py (frozen with the gate). Committed files outside the
+# An entry of an older version may hold gate_hash or tier, and its state a top-level "gate" key: they are
+# ignored and left as they are. A flag that version 1.0.58 removed is exit 2 with one sentence that says to drop it.
+# Scope: after a passed gate it runs scope-check.py. Committed files outside the
 # Task's Ownership (for a Task dispatched with --no-commit, the pane's uncommitted files as well) fail the
 # Task (errors "scope: ...") until you judged each one and rerun with
 # --accept-scope "<reason>", which is stored as verify.scope_accepted. No data for the check: a warning.
@@ -62,8 +58,7 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ST="$HERE/orch_state.py"
 TASK=""; SELF="${ORCA_TERMINAL_HANDLE:-${ORCA_AGENT_SESSION_ID:+orca_session_id:$ORCA_AGENT_SESSION_ID}}"; STATE=""; RENAME=0; ACCEPT=1; REPORT_REQ=1; ORCA=""
-ALLOW=(); ALLOW_GATE=(); SCOPE_OK=""; SCOPE_GIVEN=0; PARTIAL_OK=""; PARTIAL_GIVEN=0; FOLLOW_UP=""; FOLLOW_GIVEN=0
-ORIG_ARGS=("$@")
+ALLOW=(); SCOPE_OK=""; SCOPE_GIVEN=0; PARTIAL_OK=""; PARTIAL_GIVEN=0; FOLLOW_UP=""; FOLLOW_GIVEN=0
 die() { echo "settle.sh: $*" >&2; exit 2; }
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -75,11 +70,12 @@ while [ $# -gt 0 ]; do
     --no-acceptance) ACCEPT=0; shift ;;
     --no-report) REPORT_REQ=0; shift ;;
     --orca) ORCA="${2:-}"; shift 2 ;;
-    --allow-gate-change) ALLOW_GATE=(--allow-gate-change); shift ;;
     --accept-scope) SCOPE_OK="${2:-}"; SCOPE_GIVEN=1; shift 2 ;;
     --accept-partial) PARTIAL_OK="${2:-}"; PARTIAL_GIVEN=1; shift 2 ;;
     --follow-up) FOLLOW_UP="${2:-}"; FOLLOW_GIVEN=1; shift 2 ;;
-    -h|--help) sed -n '2,53p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,55p' "$0"; exit 0 ;;
+    --allow-gate-change)
+      die "$1 was removed in 1.0.58: drop the flag" ;;
     *) die "unknown argument $1" ;;
   esac
 done
@@ -98,13 +94,6 @@ python3 "$ST" bind-pending "$STATE" >/dev/null 2>&1 || true  # only the live orc
 python3 "$ST" get "$STATE" "$TASK" >/dev/null || die "no dispatches[] entry for $TASK in $STATE"
 [ -z "$FOLLOW_UP" ] || python3 "$ST" follow-up-check "$STATE" "$TASK" "$FOLLOW_UP" || exit 2
 field() { python3 "$ST" get "$STATE" "$TASK" "$1" 2>/dev/null || true; }
-GATE_HASH="$(field gate_hash)"
-if [ -n "$GATE_HASH" ]; then
-  GATE_DIR="$(cd "$(dirname "$STATE")" && pwd)/gate/$GATE_HASH"
-  if [ "$HERE" != "$GATE_DIR" ] && [ -f "$GATE_DIR/settle.sh" ] && [ -z "${ORCH_SETTLE_FROZEN:-}" ]; then
-    ORCH_SETTLE_FROZEN=1 exec bash "$GATE_DIR/settle.sh" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"} --state "$STATE"
-  fi
-fi
 HASH="$(field spec_hash)"; CHECKLIST="$(field checklist)"; PANE="$(field pane)"; REPORT="$(field report)"
 TERM_H="$(field terminal)"; BASE="$(field base_title)"
 [ -n "$PANE" ] || PANE="$(python3 "$ST" field "$STATE" pane_path 2>/dev/null || true)"
@@ -124,16 +113,7 @@ args=(--checklist "$CHECKLIST" --protected-diff --cwd "$PANE")
 [ "$ACCEPT" = 1 ] && args+=(--rerun-acceptance)
 [ "$REPORT_REQ" = 1 ] && [ -n "$REPORT" ] && args+=(--require-report "$REPORT")
 [ ${#ALLOW[@]} -gt 0 ] && args+=("${ALLOW[@]}")
-GATE_JSON='null'
-if [ -z "$GATE_HASH" ]; then
-  OUT='{"ok": false, "errors": ["state entry has no gate_hash: the gate scripts were not frozen at dispatch; re-dispatch with dispatch.sh"]}'
-  RC=2
-  echo "settle.sh: FAIL - no gate_hash for $TASK in $STATE; acceptance not run" >&2
-elif ! GATE_JSON="$(python3 "$ST" gate-check "$STATE" "$GATE_HASH" ${ALLOW_GATE[@]+"${ALLOW_GATE[@]}"})"; then
-  OUT="$(python3 -c 'import json,sys; g=json.loads(sys.argv[1]); print(json.dumps({"ok": False, "specIntegrity": "not checked", "errors": ["gate integrity: "+e for e in g.get("errors", [])]}))' "$GATE_JSON")"
-  RC=2
-  echo "settle.sh: FAIL - gate scripts changed; checklist not trusted, acceptance not run" >&2
-elif [ -z "$HASH" ]; then
+if [ -z "$HASH" ]; then
   OUT='{"ok": false, "errors": ["state entry has no spec_hash: cannot trust the checklist; re-dispatch with dispatch.sh"]}'
   RC=2
   echo "settle.sh: FAIL - no spec_hash for $TASK in $STATE; acceptance not run" >&2
@@ -311,10 +291,10 @@ PY
 [ -z "$SLOW_OUT" ] || OUT="$SLOW_OUT"   # a step that printed nothing must not lose the verify output
 
 STATUS="settled"; [ "$RC" = 0 ] || STATUS="verify_failed"
-ORCH_HERE="$HERE" python3 - "$STATE" "$TASK" "$STATUS" "$(val out "$OUT")" "$(val gate "$GATE_JSON")" "$(val scope "$SCOPE_JSON")" "$SCOPE_OK" "$(val open "$OPEN_JSON")" "$PARTIAL_OK" "$FOLLOW_UP" <<'PY' || echo "settle.sh: WARNING could not update state" >&2
+ORCH_HERE="$HERE" python3 - "$STATE" "$TASK" "$STATUS" "$(val out "$OUT")" "$(val scope "$SCOPE_JSON")" "$SCOPE_OK" "$(val open "$OPEN_JSON")" "$PARTIAL_OK" "$FOLLOW_UP" <<'PY' || echo "settle.sh: WARNING could not update state" >&2
 import json, sys, time, os
-state, task, status, out, gate, scope, scope_ok, open_items, partial_ok, follow_up = sys.argv[1:11]
-out, gate, scope, open_items = (open(p, encoding="utf-8").read() for p in (out, gate, scope, open_items))
+state, task, status, out, scope, scope_ok, open_items, partial_ok, follow_up = sys.argv[1:10]
+out, scope, open_items = (open(p, encoding="utf-8").read() for p in (out, scope, open_items))
 try:
     v = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
 except Exception:
@@ -323,10 +303,6 @@ patch = {"task_id": task, "status": status, "settled": time.strftime("%Y-%m-%dT%
          "verify": {k: v.get(k) for k in ("ok", "specIntegrity", "passed", "total", "errors", "warnings",
                                            "unverifiedItems", "protectedViolations", "acceptance",
                                            "acceptanceLockWaitSec")}}
-try:
-    g = json.loads(gate)
-except Exception:
-    g = None
 try:
     sc = json.loads(scope)
 except Exception:
@@ -345,8 +321,6 @@ if not isinstance(sc, dict) and status == "settled":
     kind = orch_state.task_title(orch_state.find_entry(orch_state.load(state), task) or {}).strip().lower()
     if not kind.startswith(("plan-", "verify-", "docs-")):
         patch["changes_code"] = True
-if isinstance(g, dict):
-    patch["verify"]["gate"] = {k: g.get(k) for k in ("ok", "hash", "errors", "warnings")}
 try:
     o = json.loads(open_items)
 except Exception:

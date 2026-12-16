@@ -3,7 +3,7 @@
 outside the Task's Ownership.
 
 The gate (settle.sh) checks the checklist, the evidence, protected paths and the acceptance commands,
-and after a passed gate it runs this script (frozen with the gate): a file outside the Task's Ownership
+and after a passed gate it runs this script: a file outside the Task's Ownership
 fails the Task until the coordinator judged it (settle.sh --accept-scope), and each `critical` file
 becomes a "human review" warning in the verify output and verify.critical in the state. This script
 itself only reports and writes nothing. Run it by hand to see the files before or after a settle.

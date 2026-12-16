@@ -22,7 +22,7 @@ An empty wait, a timeout, an unchanged tail or `unverifiable` liveness is only a
 
 ## Pitfalls
 
-- A build, test run, deploy or script fails for no reason in the diff: suspect state before code. Check in this order and stop at the first cause. (1) The Run's own state: the state file, an open Dispatch on the terminal, a changed gate hash. (2) The environment: tool and runtime versions, PATH, a stale cache, a server left running. (3) Configuration. (4) Leftover files: locks, temp files, half-written output. (5) Only then the code. Put that order into the spec of the fix Task. Have the worker reproduce the failure with the exact command before it changes anything.
+- A build, test run, deploy or script fails for no reason in the diff: suspect state before code. Check in this order and stop at the first cause. (1) The Run's own state: the state file, an open Dispatch on the terminal. (2) The environment: tool and runtime versions, PATH, a stale cache, a server left running. (3) Configuration. (4) Leftover files: locks, temp files, half-written output. (5) Only then the code. Put that order into the spec of the fix Task. Have the worker reproduce the failure with the exact command before it changes anything.
 - `--worktree current` outside a terminal resolves to the coordinator's worktree without a warning. Pass `path:"<pane>"`.
 - An agent stuck on a dialog (a usage-credits prompt, for example) still returns `input_accepted`. Send Enter only to terminals you own.
 - Never `terminal close` a worker that Orca owns (one that `--agent` created): `worker-release` it. The `opened[]` terminals are plain terminals, which `off` closes after the user's yes. Never close a user's terminal.

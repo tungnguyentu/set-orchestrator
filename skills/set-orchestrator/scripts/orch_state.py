@@ -5,13 +5,7 @@
   orch_state.py field STATE FIELD                print a top-level field (pane_path, skill_family, ...)
   orch_state.py roster-title STATE HANDLE        print roster[].title for a terminal handle
   orch_state.py upsert STATE JSON                merge JSON into dispatches[] entry with the same task_id
-  orch_state.py model-tier MODEL                 print the tier (light|standard|heavy|frontier) of a model name
-  orch_state.py worker-info STATE HANDLE FIELD   print a roster[] field (title, model, effort) or tier for a handle
-  orch_state.py tier-workers STATE TIER          print "title (model)" of each roster worker whose tier is TIER
-  orch_state.py accept-frontier STATE TASK --quote "<user's words>"
-                                                 record the user's yes for a frontier Task (frontier_accepted[TASK])
-  orch_state.py frontier-accepted STATE TASK [FIELD]
-                                                 print the acceptance record (JSON) or one field; exit 4 when none
+  orch_state.py worker-info STATE HANDLE FIELD   print a roster[] field (title, model, effort, role) for a handle
   orch_state.py open-dispatches STATE HANDLE [--exclude TASK]
                                                  print one line per dispatch of the terminal still dispatched or
                                                  active (other than TASK); nothing when there is none
@@ -35,12 +29,12 @@
                                                  Exit 2 on an empty path or empty words, a missing state file,
                                                  the whole pane (".", the pane itself: use --path '*'), and a
                                                  path outside the pane (never denied, so nothing to record)
-  orch_state.py method-lines --family F --title "<t>" --tier T --agent A --plugin 0|1 [--method "<a,b>"|none]
+  orch_state.py method-lines --family F --title "<t>" --agent A --plugin 0|1 [--method "<a,b>"|none]
                                                  print the brief lines that name the method skills of one Task
-                                                 (pstack only; another family prints nothing). A light Task gets
-                                                 "Method: work directly" and no skill. plan-, verify- and docs-
-                                                 Tasks get their own skills. --method sets the list for this
-                                                 Task. Names are /pstack:<n> when the worker's agent has pstack
+                                                 (pstack only; another family prints nothing). A build Task gets
+                                                 the seven build skills. plan-, verify- and docs- Tasks get their
+                                                 own skills. --method sets the list for this Task, and --method
+                                                 none prints "Method: work directly" and no skill. Names are /pstack:<n> when the worker's agent has pstack
                                                  as a plugin (--plugin 1), else /<n>. Exit 2 on an unknown name
   orch_state.py local-task STATE --title "<t>" --result "<what was done and how you checked it>"
                            (--request <r1>[,<r2>] | --no-request "<reason>") [--report <path>]
@@ -105,7 +99,7 @@
   orch_state.py ledger STATE [--scripts DIR]     the open requests and questions as the hooks print them
   orch_state.py on-write STATE JSON             merge on.sh's top-level keys into the state file and print
                                                 {"resumed", "path", "roster"}. dispatches[], requests[],
-                                                questions[], opened[], autocompact[], gate, frontier_accepted,
+                                                questions[], opened[], autocompact[],
                                                 context_resets and started are never overwritten, and roster[]
                                                 is merged by handle so model, effort and role survive. A
                                                 missing file is created
@@ -124,11 +118,6 @@
                                                  and never for a verify- title). Paths compare in one spelling:
                                                  ./src/app.py, 'src/app.py' and src/lib/** are src/app.py and
                                                  src/lib/, a note such as "(new file)" is dropped
-  orch_state.py keep-context-check STATE HANDLE --own "<Ownership>" [--exclude TASK]
-                                                 exit 2 with the reason when the Ownership shares no path with
-                                                 the last Task the terminal took (nothing to compare, or a context
-                                                 reset after that Task started: exit 0). A glob meets a path
-                                                 under its fixed part (src/**/*.py meets src/app.py)
   orch_state.py change-check TEXT [--template PATH]
                                                  exit 2 with the reason when a --change text holds the Method
                                                  line ("Method skills you may invoke: /..."), a contract marker,
@@ -136,7 +125,7 @@
                                                  contract (PATH) or of a Method or Context cell of the
                                                  skill-families.md next to it
   orch_state.py report STATE                     print the final-report data: one row per Task, first-attempt
-                                                 passes per tier, overrides and accepted reasons (a brief sent
+                                                 passes, overrides and accepted reasons (a brief sent
                                                  to a busy terminal included), the edits the user allowed, abandons,
                                                  open and partial requests, open questions, a line when no
                                                  verify-regression-* Task is settled, and a "reflect" line
@@ -147,17 +136,12 @@
                                                  that calls Orca uses it unless its --orca flag names one
   orch_state.py extract-id KIND < orca.json     print result.<KIND>.id (KIND = task | dispatch | run)
   orch_state.py parse-done-when SPEC_FILE        print the numbered Done-when items, one per line
-  orch_state.py gate-snapshot STATE SCRIPTS_DIR [--accept-gate-change]
-                                                 freeze the gate scripts into <state dir>/gate/<hash>/
-                                                 (exit 5: skill scripts changed since the last snapshot)
-  orch_state.py gate-check STATE HASH [--allow-gate-change]
-                                                 exit 5 when the frozen copy or the skill dir changed
 
 The state file is ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/<self>.json (outside the
 worktree, so workers do not write it). Updates take an exclusive lock and replace atomically,
 so parallel dispatch.sh calls in one wave do not lose entries.
 """
-import datetime, hashlib, json, os, posixpath, re, shlex, shutil, sys, time, fnmatch
+import datetime, json, os, posixpath, re, shlex, shutil, sys, time, fnmatch
 
 try:
     import fcntl
@@ -208,31 +192,6 @@ def upsert(path, patch):
 def set_top(path, key, value):
     """Set one top-level state field under the same lock as upsert."""
     locked_update(path, lambda state: state.__setitem__(key, value))
-
-
-# ---- tiers and frontier acceptance -----------------------------------------------------------
-# Tier of a worker, from the model recorded in roster[]. Tier meanings and the routing rules are in
-# references/model-routing.md; keep this table in step with its "Tiers" table. First match wins.
-# A missing, empty, "unknown" or unrecognized model (other agents such as codex or grok) is
-# "standard".
-MODEL_TIERS = (("haiku", "light"), ("sonnet", "standard"), ("opus", "heavy"), ("fable", "frontier"))
-
-
-def model_tier(model):
-    m = (model or "").lower()
-    for needle, tier in MODEL_TIERS:
-        if needle in m:
-            return tier
-    return "standard"
-
-
-def model_family(model):
-    """The model, for comparing two workers: the MODEL_TIERS name in it (sonnet and claude-sonnet-4-5 are
-    both "sonnet"), else the lower-case name itself; "" when it is missing or "unknown"."""
-    m = str(model or "").strip().lower()
-    if m in ("", "unknown"):
-        return ""
-    return next((needle for needle, _ in MODEL_TIERS if needle in m), m)
 
 
 def roster_rows(state):
@@ -318,14 +277,6 @@ def overlaps(state, task_id, own, protected):
     return out
 
 
-def accept_frontier(path, task_id, quote):
-    """Store the user's yes for one frontier Task: frontier_accepted[task_id] = {quote, at}."""
-    if not str(quote or "").strip():
-        raise ValueError("--quote must hold the user's words; an empty quote is not an acceptance")
-    rec = {"quote": quote, "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
-    locked_update(path, lambda state: state.setdefault("frontier_accepted", {}).__setitem__(str(task_id), rec))
-
-
 # ---- open dispatches, abandon, context resets -------------------------------------------------
 OPEN_STATUSES = ("dispatched", "active")
 NOT_STARTED_STATUSES = ("dispatch_failed", "send_failed")  # the brief never reached the worker
@@ -371,7 +322,7 @@ def abandon(path, reason, task=None, terminal=None, every=False, user_said=None)
         raise ValueError("--reason must say why; an empty reason is not accepted")
     if not str(user_said or "").strip():
         raise ValueError("--user-said \"<the user's words>\" is required: abandon gives a Task up and needs "
-                         "the user's word. A finished Task is closed with the frozen settle.sh, never with "
+                         "the user's word. A finished Task is closed with settle.sh, never with "
                          "abandon. When settle.sh fails for a reason that is not the worker's, stop and tell "
                          "the user")
     if sum((task is not None, terminal is not None, bool(every))) != 1:
@@ -563,18 +514,17 @@ WORK_DIRECTLY = ("Method: work directly. Read the code around the target, make t
                  "and review your own diff before you finish. Invoke no method skill for this Task.")
 
 
-def method_lines(family, title, tier, agent, plugin, method=None):
+def method_lines(family, title, agent, plugin, method=None):
     """The brief lines that name the method skills of one Task. Raises ValueError on a bad --method.
 
     A pstack skill runs only when the message the worker received holds its command, so the brief must
-    name each one, and every name costs the worker context. Hence only the skills of the Task's kind
-    and tier, in one spelling: /pstack:<name> when the worker's agent has pstack as a plugin (Claude
-    Code, Codex), /<name> for plain skills (Pi, OpenCode). A light Task names none."""
+    name each one, and every name costs the worker context. Hence only the skills of the Task's kind,
+    in one spelling: /pstack:<name> when the worker's agent has pstack as a plugin (Claude Code, Codex),
+    /<name> for plain skills (Pi, OpenCode). A build Task gets BUILD_SKILLS, and --method none names none."""
     if family != "pstack":
         return []
     p = "/pstack:" if plugin else "/"  # the caller knows how this worker's agent has pstack installed
     kind = next((k for k in KIND_SKILLS if str(title or "").lower().startswith(k)), None)
-    long_task = kind is None and tier in ("heavy", "frontier")
     extra = []
     if method is not None:
         chosen = [n.strip() for n in str(method).split(",")]
@@ -588,12 +538,8 @@ def method_lines(family, title, tier, agent, plugin, method=None):
     elif kind:
         skills, line = KIND_SKILLS[kind]
         extra = [line.format(p=p)]
-    elif tier == "light":
-        return [WORK_DIRECTLY]
     else:
-        skills = BUILD_SKILLS + (("show-me-your-work", "figure-it-out") if long_task else ())
-    if long_task and "show-me-your-work" in skills:
-        extra = [f"Long Task: keep a decision log with {p}show-me-your-work and name its path in your report."]
+        skills = BUILD_SKILLS
     return ["Method skills you may invoke: " + " ".join(p + n for n in skills)] + extra
 
 
@@ -817,34 +763,9 @@ def retry_error(state, title, attempt, retry_of, own, deps, task=None):
         if failed:
             first = failed[0]["task_id"]
             return (f"'{title}' is the title of {first}, which failed its gate. Another attempt at it is a retry: "
-                    f"use --attempt 2 --retry-of {first} on another model or effort, or give a different Task its own "
+                    f"use --attempt 2 --retry-of {first}, or give a different Task its own "
                     "title")
     return ""
-
-
-def previous_task(state, handle, exclude=None):
-    """The last dispatch that reached the terminal (latest start, then latest entry), other than exclude."""
-    epoch = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
-    rows = [(parse_ts(d.get("started")) or epoch, i, d) for i, d in enumerate(state.get("dispatches") or [])
-            if isinstance(d, dict) and d.get("terminal") == handle and d.get("status") not in NOT_STARTED_STATUSES
-            and str(d.get("task_id")) != str(exclude)]
-    return max(rows, key=lambda r: (r[0], r[1]))[2] if rows else None
-
-
-def keep_context_error(state, handle, own, exclude=None):
-    """Why --keep-context does not fit, or "": the Task continues the previous one only on the same files.
-    A context reset after the previous Task started leaves nothing to continue, so nothing to refuse."""
-    prev = previous_task(state, handle, exclude)
-    theirs = path_tokens((prev or {}).get("ownership"))
-    if not theirs or any(paths_meet(a, b) for a in path_tokens(own) for b in theirs):
-        return ""
-    resets = state.get("context_resets") if isinstance(state.get("context_resets"), dict) else {}
-    reset = parse_ts((resets.get(handle) or {}).get("at"))
-    started = parse_ts(prev.get("started"))
-    if reset is not None and (started is None or started <= reset):
-        return ""
-    return (f"--keep-context says this Task continues the worker's previous one, but its Ownership '{own}' shares "
-            f"no path with {prev.get('task_id')} ('{prev.get('ownership')}'), the last Task this worker took")
 
 
 CONTRACT_TEXT_MIN = 40  # a sentence or line of the worker contract this long is never written by chance
@@ -1427,8 +1348,7 @@ def ledger_lines(state, state_path, scripts_dir, limit=5, focus=None, recorded=F
 # ---- the state file at `on` -------------------------------------------------------------------
 # Keys on.sh must never overwrite: they are the Run's memory, not its setup. A second `on` in one
 # pane, or an `on` after a compaction, has to leave them exactly as they are.
-ON_KEEP = ("dispatches", "requests", "questions", "opened", "autocompact", "gate", "frontier_accepted",
-           "context_resets", "started")
+ON_KEEP = ("dispatches", "requests", "questions", "opened", "autocompact", "context_resets", "started")
 
 
 def on_write(path, patch):
@@ -1605,11 +1525,9 @@ def request_stats(state):
 
 
 # ---- the final report --------------------------------------------------------------------------
-TIER_ORDER = ("light", "standard", "heavy", "frontier")
 # (entry key, label) of every override and accepted reason a dispatch or a settle can store
-OVERRIDE_KEYS = (("tier_override", "tier override"), ("role_override", "role override"),
-                 ("overlap_override", "overlap override"), ("keep_context", "kept context"),
-                 ("frontier_quote", "frontier accepted"), ("send_busy", "sent to a busy terminal"))
+OVERRIDE_KEYS = (("role_override", "role override"), ("overlap_override", "overlap override"),
+                 ("send_busy", "sent to a busy terminal"))
 VERIFY_KEYS = (("scope_accepted", "scope accepted"), ("partial_accepted", "partial accepted"),
                ("follow_up", "follow-up Task"))
 
@@ -1618,20 +1536,14 @@ def report_lines(state):
     """The data of the Run's final report, as plain text lines in a stable order (dispatch order)."""
     rows = [d for d in state.get("dispatches") or [] if isinstance(d, dict)]
     cell = lambda v, n=60: one_line(v, n).replace("|", "/") or "-"  # noqa: E731
-    out = [f"Tasks ({len(rows)}): task | title | worker | tier | model | effort | attempt | status"]
+    out = [f"Tasks ({len(rows)}): task | title | worker | model | effort | attempt | status"]
     for d in rows:
         out.append(" | ".join(cell(v) for v in (d.get("task_id"), task_title(d), d.get("base_title") or d.get("terminal"),
-                                                d.get("tier"), d.get("model"), d.get("effort"), d.get("attempt") or 1,
+                                                d.get("model"), d.get("effort"), d.get("attempt") or 1,
                                                 d.get("status"))))
-    first = {}
-    for d in rows:
-        if str(d.get("attempt") or 1) == "1" and d.get("status") in ("settled", "verify_failed"):
-            n = first.setdefault(str(d.get("tier") or "-"), [0, 0])
-            n[0] += d.get("status") == "settled"
-            n[1] += 1
-    tiers = [t for t in TIER_ORDER if t in first] + sorted(t for t in first if t not in TIER_ORDER)
-    out.append("First-attempt passes by tier: " + (", ".join(f"{t} {first[t][0]}/{first[t][1]}" for t in tiers)
-                                                   or "none settled yet"))
+    first = [d.get("status") == "settled" for d in rows
+             if str(d.get("attempt") or 1) == "1" and d.get("status") in ("settled", "verify_failed")]
+    out.append(f"First-attempt passes: {sum(first)}/{len(first)}")
     overrides = []
     for d in rows:
         v = d.get("verify") if isinstance(d.get("verify"), dict) else {}
@@ -1682,99 +1594,6 @@ def report_lines(state):
                    + ", ".join(f"{cell(d.get('task_id'))} retries {cell(d.get('retry_of'))}" for d in retried)
                    + "). Find why each first attempt failed, and fix that cause in the spec, the brief or the skill.")
     return out
-
-
-# ---- gate snapshot ---------------------------------------------------------------------------
-# Workers run as the same OS user in bypass mode, so they can edit this skill's scripts. The
-# coordinator therefore freezes the gate scripts once (trust on first use, at the first
-# dispatch.sh of a state file) into <state dir>/gate/<manifest hash>/ (read-only files), runs
-# settle.sh / verify-checklist.py from that copy, and at every settle compares (a) the copy with
-# its own hash and (b) the skill directory with the copy. Any difference fails the Task.
-GATE_FILES = ("verify-checklist.py", "checklist_spec.py", "orch_state.py", "settle.sh", "dispatch.sh",
-              "orca-done.sh", "mark-item.py", "write-report.py", "init-checklist.py", "scope-check.py",
-              "worklog.py", "report_flags.py")
-
-
-def file_sha(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def gate_manifest(d):
-    missing = [n for n in GATE_FILES if not os.path.isfile(os.path.join(d, n))]
-    if missing:
-        raise FileNotFoundError(f"gate files missing in {d}: {', '.join(missing)}")
-    return {n: file_sha(os.path.join(d, n)) for n in GATE_FILES}
-
-
-def manifest_hash(m):
-    return hashlib.sha256(json.dumps(m, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-
-def gate_dir(state_path, h):
-    return os.path.join(os.path.dirname(os.path.abspath(state_path)), "gate", h)
-
-
-def changed(a, b):
-    return sorted(n for n in GATE_FILES if a.get(n) != b.get(n))
-
-
-def gate_snapshot(state_path, src, accept_change=False):
-    """Freeze src's gate scripts; return (exit code, result dict)."""
-    src = os.path.abspath(src)
-    m = gate_manifest(src)
-    h = manifest_hash(m)
-    prev = load(state_path).get("gate") or {}
-    if prev.get("hash") and prev["hash"] != h and not accept_change:
-        diff = changed(prev.get("files") or {}, m)
-        return 5, {"ok": False, "error": "gate scripts in the skill directory changed since the snapshot "
-                   f"{prev['hash'][:12]} ({', '.join(diff)}). If you changed them yourself, rerun with "
-                   "--accept-gate-change; otherwise a worker edited them: inspect the diff first."}
-    dst = gate_dir(state_path, h)
-    if os.path.isdir(dst):
-        got = gate_manifest(dst)
-        if manifest_hash(got) != h:
-            return 6, {"ok": False, "error": f"gate snapshot {dst} was modified ({', '.join(changed(m, got))})"}
-    else:
-        tmp = f"{dst}.tmp.{os.getpid()}"
-        os.makedirs(tmp)
-        for n in GATE_FILES:
-            shutil.copy2(os.path.join(src, n), os.path.join(tmp, n))
-            os.chmod(os.path.join(tmp, n), 0o444)
-        os.replace(tmp, dst)
-        os.chmod(dst, 0o555)
-    if prev.get("hash") != h:
-        set_top(state_path, "gate", {"hash": h, "dir": dst, "source": src, "files": m,
-                                     "created": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
-    return 0, {"ok": True, "hash": h, "dir": dst, "settle": os.path.join(dst, "settle.sh")}
-
-
-def gate_check(state_path, h, allow_source_change=False):
-    """Check the frozen copy h against its own hash and the skill dir against the copy."""
-    dst = gate_dir(state_path, h)
-    res = {"ok": True, "hash": h, "dir": dst, "errors": [], "warnings": []}
-    try:
-        got = gate_manifest(dst)
-    except FileNotFoundError as e:
-        res["errors"].append(str(e))
-        got = None
-    if got is not None and manifest_hash(got) != h:
-        res["errors"].append(f"gate snapshot {dst} was modified after dispatch")
-    src = (load(state_path).get("gate") or {}).get("source")
-    if got is not None and src:
-        try:
-            diff = changed(got, gate_manifest(src))
-        except FileNotFoundError as e:
-            diff = [str(e)]
-        if diff:
-            msg = (f"gate scripts in the skill directory {src} differ from the snapshot used at dispatch: "
-                   f"{', '.join(diff)} (the worker-side gate may have been edited)")
-            (res["warnings"] if allow_source_change else res["errors"]).append(msg)
-    res["ok"] = not res["errors"]
-    return (0 if res["ok"] else 5), res
 
 
 def extract_id(obj, kind):
@@ -1946,17 +1765,9 @@ def main(argv):
             return 2
         upsert(argv[2], patch)
         return 0
-    if cmd == "model-tier":
-        print(model_tier(argv[2] if len(argv) > 2 else ""))
-        return 0
     if cmd == "worker-info":
         r = roster_entry(load(argv[2]), argv[3])
-        print(model_tier(r.get("model")) if argv[4] == "tier" else r.get(argv[4]) or "")
-        return 0
-    if cmd == "tier-workers":
-        for r in roster_rows(load(argv[2])):
-            if model_tier(r.get("model")) == argv[3]:
-                print(f"{r.get('title') or r.get('handle')} ({r.get('model') or 'unknown'})")
+        print(r.get(argv[4]) or "")
         return 0
     if cmd == "opened-add":
         opts = {"--agent": "", "--title": "", "--model": "", "--effort": ""}
@@ -1970,16 +1781,14 @@ def main(argv):
         opened_add(argv[2], argv[3], opts["--agent"], opts["--title"], opts["--model"], opts["--effort"],
                    "--failed" in argv[4:])
         return 0
-    if cmd in ("retry-check", "keep-context-check", "change-check"):
+    if cmd in ("retry-check", "change-check"):
         def opt(name, default=""):
             return argv[argv.index(name) + 1] if name in argv[:-1] else default
         if cmd == "change-check":
             err = change_error(argv[2] if len(argv) > 2 else "", opt("--template") or None)
-        elif cmd == "retry-check":
+        else:
             err = retry_error(load(argv[2]), opt("--title"), opt("--attempt", "1"), opt("--retry-of"), opt("--own"),
                               opt("--deps"), opt("--task") or None)
-        else:
-            err = keep_context_error(load(argv[2]), argv[3], opt("--own"), opt("--exclude") or None)
         if err:
             print(err, file=sys.stderr)
             return 2
@@ -2014,20 +1823,6 @@ def main(argv):
         task = argv[argv.index("--task") + 1] if "--task" in argv[:-1] else ""
         for line in overlaps(load(argv[2]), task, own, prot):
             print(line)
-        return 0
-    if cmd == "accept-frontier":
-        i = argv.index("--quote") if "--quote" in argv else -1
-        try:
-            accept_frontier(argv[2], argv[3], argv[i + 1] if 0 <= i < len(argv) - 1 else "")
-        except ValueError as e:
-            print(f"accept-frontier: {e}", file=sys.stderr)
-            return 2
-        return 0
-    if cmd == "frontier-accepted":
-        rec = (load(argv[2]).get("frontier_accepted") or {}).get(str(argv[3]))
-        if not rec:
-            return 4
-        print(rec.get(argv[4], "") if len(argv) > 4 else json.dumps(rec, ensure_ascii=False))
         return 0
     if cmd == "open-dispatches":
         ex = argv[argv.index("--exclude") + 1] if "--exclude" in argv[4:] else None
@@ -2071,7 +1866,7 @@ def main(argv):
         opts = {rest[i]: (rest[i + 1] if i + 1 < len(rest) else "") for i in range(0, len(rest), 2)}
         try:
             if cmd == "method-lines":
-                for line in method_lines(opts.get("--family"), opts.get("--title"), opts.get("--tier"),
+                for line in method_lines(opts.get("--family"), opts.get("--title"),
                                          opts.get("--agent"), opts.get("--plugin") == "1", opts.get("--method")):
                     print(line)
             else:
@@ -2170,14 +1965,6 @@ def main(argv):
         for it in parse_done_when(open(argv[2], encoding="utf-8").read()):
             print(it)
         return 0
-    if cmd == "gate-snapshot":
-        rc, res = gate_snapshot(argv[2], argv[3], "--accept-gate-change" in argv[4:])
-        print(json.dumps(res, ensure_ascii=False))
-        return rc
-    if cmd == "gate-check":
-        rc, res = gate_check(argv[2], argv[3], "--allow-gate-change" in argv[4:])
-        print(json.dumps(res, ensure_ascii=False))
-        return rc
     if cmd == "now":
         print(time.strftime("%Y-%m-%dT%H:%M:%S%z"))
         return 0

@@ -6,7 +6,7 @@ Version-matched upstream docs: `ORCA skills get orchestration --reference refere
 
 - For Orca results, read `state`, `stage`, `failedStage` and `lastError`. Exit code 1 is a failure even when the JSON says `ok:true`.
 - A `question` comes from `dispatch:<id>` with the payload `{taskId, dispatchId, question, options}`. Answer it with `reply --id <msg.id>`.
-- A `worker_done` payload is `{taskId, dispatchId, outcome}`. Act only on the `dispatchId` you await. The frozen `settle.sh` decides whether it passed.
+- A `worker_done` payload is `{taskId, dispatchId, outcome}`. Act only on the `dispatchId` you await. `settle.sh` decides whether it passed.
 - An empty or timed-out `check --wait` is a checkpoint, not an error.
 
 ## Completion accounting
@@ -17,11 +17,11 @@ A context-only Dispatch (the `dispatch.sh` path) needs no cleanup: `worker-relea
 
 Every Claude worker gets `/autocompact 400k` once (`setup.md`, step 6).
 
-When the status line in `terminal read` shows `Context ... NN%` above 70, run `fresh-worker.sh` before the next brief, without waiting for exit 8. If you know the reset command of an agent that is not Claude, use it. Otherwise skip the reset and note it in the report.
+When the status line in `terminal read` shows `Context ... NN%` above 70, run `fresh-worker.sh` before the next brief, without waiting for exit 8. `dispatch.sh` refuses a Claude worker that already took 6 Tasks since its last context reset (exit 8), and no flag lifts that cap. If you know the reset command of an agent that is not Claude, use it. Otherwise skip the reset and note it in the report.
 
 ## Failed Task retry
 
-Title the retry `<title> (retry)` and keep its acceptance. Start its spec with the reason: "Previous attempt failed: <reason>" or "Previous attempt missed Done-when: <items>". Dispatch it with `--attempt 2 --retry-of <failed task>` to a worker one rung up (`model-routing.md`, "Verify first, escalate after").
+Title the retry `<title> (retry)` and keep its acceptance. Start its spec with the reason: "Previous attempt failed: <reason>" or "Previous attempt missed Done-when: <items>". Dispatch it with `--attempt 2 --retry-of <failed task>` and the failed Task's Ownership and deps. Any worker whose role fits may take it.
 
 A verification failure counts as the first failure, even when `worker_done` said `succeeded`. A second failure stops the Task. Its dependents stay blocked, independent Tasks continue, and the final report lists it.
 
@@ -57,14 +57,14 @@ A regression, or a report that does not say what it checked, is a verification i
 
 The pane's workers fill three roles. `on` gives them to open workers (`setup.md`, step 4).
 
-- Evaluator: the worker marked `role: evaluator`, a Claude worker of its own by default. It checks work and never writes it, so it takes every `verify-` Task and only those. Every Task that changed code gets one (`settle.sh` prints the command). A verify Task takes the tier of the evaluator's model, and verify Tasks wait in line for it. Use `--role-override "<reason>"` for one that cannot wait. Title the Task that creates or maintains the `verify-<app>` skill `verification-skill-<app>`, because it writes files and must go to a generator.
+- Evaluator: the worker marked `role: evaluator`, a Claude worker of its own by default. It checks work and never writes it, so it takes every `verify-` Task and only those. Every Task that changed code gets one (`settle.sh` prints the command). Verify Tasks wait in line for it. Use `--role-override "<reason>"` for one that cannot wait. Title the Task that creates or maintains the `verify-<app>` skill `verification-skill-<app>`, because it writes files and must go to a generator.
 - Planner: the worker marked `role: planner`, a Codex worker by default. It writes every analysis and plan the user asks for: an analysis of the requirements ("phân tích đầu bài"), a plan, a design, a comparison of approaches, and the outcome of "Outcome before Tasks". This holds also when the user asks only for the analysis. The user decided this, so that a second model reads the request without your assumptions.
   - You may read the code and the work log to brief the planner and to check its file. You do not write the analysis yourself, and neither does your own subagent. A direct question that one lookup answers is still yours.
-  - Dispatch a `plan-<title>` Task with the tier of the planner's model (`standard` when the roster names no stronger one). `Goal:` is the user's words. The spec holds what `worklog.py` and your own search found.
+  - Dispatch a `plan-<title>` Task to the planner. `Goal:` is the user's words. The spec holds what `worklog.py` and your own search found.
   - Done-when has five items. (1) The file lists what a user can do at the end, one feature per line. (2) It lists what stays out. (3) It lists the technical decisions every Task shares, with the file or interface each one touches. (4) It changes no product file. (5) It names every question only the user can answer.
   - Read the file when the Task settles. Correct what contradicts the user's words or the work log. Show it to the user with the first wave, then split it.
   - With no planner, or for a request that fits one or two Tasks, write the outcome yourself.
-  - The planner never verifies and never builds, because the user's Codex usage is limited. Use `--role-override "<reason>"` only when the user sends a Task to Codex by name. To reach the planner's tier, switch a Claude worker (`model-routing.md`) or pass `--tier-override`.
+  - The planner never verifies and never builds, because the user's Codex usage is limited. Use `--role-override "<reason>"` only when the user sends a Task to Codex by name.
 - Generator: every other worker: the other Claude workers, an OpenCode worker, a second Codex worker. Implement Tasks go to any of them that has no open Dispatch.
 
 ## Outcome before Tasks
@@ -122,7 +122,7 @@ When the user runs the application, sees an error and pastes it back, the user i
 
 - When the project has none, creating it is the first Task of the Run. Do not ask the user, because they decided that a project without one gets one. A sentence to the user that the skill is missing is not an answer. The dispatch is.
   - Say in one line at `on` that you dispatch it. Dispatch it before the first Task that changes something a user can see.
-  - Title `verification-skill-<app>` (not `verify-…`, which is for the evaluator), tier `heavy`, Ownership the `verify-<app>` skill directory.
+  - Title `verification-skill-<app>` (not `verify-…`, which is for the evaluator), Ownership the `verify-<app>` skill directory.
   - Done-when: the skill starts the real application and reaches at least 3 features the way a user does. Its report holds the proof of one full run.
   - With pstack the worker runs `/pstack:create-verification-skill`: dispatch with `--method create-verification-skill`. Without pstack the spec asks for the same content: how to start the application, how to reach each feature, what proof to capture, and a feature map.
   - The worker starts the application on its usual development port and never touches real data or a production target.
@@ -159,7 +159,7 @@ The user should not have to read every line a worker wrote. In the final report,
 
 ## Task titles, decision logs and reflect
 
-With the `pstack` family, `dispatch.sh` names the fitting skills in the brief from the Task's title and tier. Title a Task that only writes documentation `docs-<title>`. For a verify Task, write in the spec which states or which number the evaluator must check, so the named skill has a target. Read the decision log of a `heavy` or `frontier` Task in your step 5 before you settle it.
+With the `pstack` family, `dispatch.sh` names the fitting skills in the brief from the Task's title. A build Task gets the seven build skills, and `--method none` gives a small Task the line "Method: work directly". Title a Task that only writes documentation `docs-<title>`. For a verify Task, write in the spec which states or which number the evaluator must check, so the named skill has a target.
 
 `/pstack:reflect` reads this session and proposes edits to existing skills. Show the user each proposed edit and apply none without their yes.
 
@@ -209,8 +209,8 @@ Dispatch to a worker instead when the work edits product code, tests, configurat
 Rules for your own subagent:
 
 - For side work, say in its prompt that it is read-only and name the files or the question. Do not pass the whole conversation.
-- Set its model explicitly: a small model for search and log reading, a `heavy` model for a review or a design comparison.
-- It never closes a Task. Only the frozen `settle.sh` closes a finished Task, and a subagent review does not replace the acceptance commands.
+- Set its model explicitly: a small model for search and log reading, a strong model for a review or a design comparison.
+- It never closes a Task. Only `settle.sh` closes a finished Task, and a subagent review does not replace the acceptance commands.
 - Side work is not a Task: create no Dispatch or work-log entry for it. Name it in your report to the user when its result changed a decision. A small Task gets its `local-task` record.
 - If it reports that a change is needed, write a spec and dispatch a Task. Do not let it make the change, and do not make it yourself.
 
@@ -220,16 +220,16 @@ Step 1, restate, then spec. Restate the request in one sentence: which screen, w
 
 For a short request that needs several Tasks, write the outcome first ("Outcome before Tasks"). Then write a self-contained spec per Task:
 
-- Target, Change, and Tier (the lowest that fits, `model-routing.md`).
+- Target and Change.
 - Original goal (the user's words), In scope, Out of scope, Constraints, and Ownership (the files it may edit).
 - Protected paths: tests, fixtures, snapshots, CI config, lockfiles, and the Ownership of settled Tasks. Never the Ownership of a Task in the same wave.
 - Observable acceptance: exact fast test and build commands, with the existing tests of the touched modules ("Old features still work").
 - A numbered Done-when list of observable items (a file path, a command, or a UI check you can rerun). Never "implement X end-to-end".
-- A domain skill when one fits, for example `/ak-frontend-development` or `/ce-test-browser`, named in `Change:`.
+- A domain skill when one fits, for example `/ak-frontend-development`, named in `Change:`.
 - The callers item for a change to code with other callers, and the performance checklist for UI, API, data and asset Tasks.
 - If the user asked for no commit, `--no-commit`. The scope check then reads the working tree.
 
-Step 2, pick terminals. When no worker of the Task's tier is idle, switch an idle Claude worker: `fresh-worker.sh --terminal <h> --model <name> [--effort <level>]`. Otherwise use the nearest idle tier and note it for the report. Do not open a terminal without the user's request, but tell them which `--open <agent>@<model>` would fit (`setup.md`, step 4).
+Step 2, pick terminals. Any idle worker whose role fits takes the Task. To change a Claude worker's model at a Task boundary: `fresh-worker.sh --terminal <h> --model <name> [--effort <level>]` (`model-routing.md`). Do not open a terminal without the user's request, but tell them which `--open <agent>@<model>` would fit (`setup.md`, step 4).
 
 - A terminal that joined after `on` gets the title `<agent>-<n>` with the next free number before its first brief.
 - When the user names a worker by its tab title ("giao cho 2FA"), run `python3 scripts/pane-roster.py --pane "<pane path>" --self $SELF --title "<text>"`. On no match or several matches, show the user the candidates and ask. Never guess, and never search other panes.
@@ -238,7 +238,7 @@ Step 3, after the send. Glance once with `ORCA terminal read --terminal <h> --li
 
 Step 5, verify yourself, because an agent can overstate what it did.
 
-1. Run the frozen `settle.sh`, whatever the body says, and read its JSON `errors`.
+1. Run `settle.sh`, whatever the body says, and read its JSON `errors`.
 2. Exit 0 still needs your eye. Check `unverifiedItems` (plain-text evidence) yourself, and check that the evidence matches the diff.
 3. Read the diff: `git log --oneline -3`, `git show --stat <hash>`. It must stay inside Ownership and must not damage out-of-scope files. Test counts must be plausible. Rerun the acceptance commands when in doubt. For a no-commit Task, use `git status --short` and read the changed files.
 4. Scope. Judge each file outside Ownership. A test or a note next to an owned file is normal: accept it and name it in the final report. An unrelated file is scope creep: send a follow-up Task to revert it. When the file belonged to the change, accept it and widen Ownership in the next spec.
@@ -247,7 +247,7 @@ Step 5, verify yourself, because an agent can overstate what it did.
 
 Step 6, own context. At every wave boundary and after each `check --wait` return, read your own `Context ██░░ NN%` line with `ORCA terminal read --terminal $SELF --limit 20`. A chat session cannot read itself: use the figure the harness shows you, or treat every third wave as the threshold. Above 70 %:
 
-1. Update the state file. Write `plans/handoffs/session-handoff.md` in the pane: with `/ak-handoff "orchestrator <run_id>" --output plans/handoffs/session-handoff.md --force` for `ak`, with `/ce-handoff create "orchestrator <run_id>"` copied there for `ce`, else by hand. It holds the Run, the state file, active dispatches, open questions and the next action.
+1. Update the state file. Write `plans/handoffs/session-handoff.md` in the pane: with `/ak-handoff "orchestrator <run_id>" --output plans/handoffs/session-handoff.md --force` for `ak`, else by hand. It holds the Run, the state file, active dispatches, open questions and the next action.
 2. Queue two inputs to yourself with `ORCA terminal send --terminal $SELF --enter --text ...`. First `/compact keep: orchestrator role, run id, state file path, plans/handoffs/session-handoff.md, active dispatches and their terminals, forwarded questions`. Then `/set-orchestrator status, then continue the coordinator loop`. End the turn so the queue runs.
 3. In a chat session, print those two lines and ask the user to send them in that order.
 
@@ -262,7 +262,7 @@ Step 8, final report. When every dispatch is settled, or the run is stuck, send 
 - Every open question, asked again in full. A question the user never answered is not closed by time.
 - Shape the part that waits on the user like `/pstack:ketchup`. Per call: your pick, what it changes, the evidence for it, and the risk. The user decides from the report alone, without opening a file or a Task.
 - The questions forwarded to the user and the answers given.
-- For each retry, the rung it used and why.
+- For each retry, the worker and model it used and why.
 - Anything left open and the next step.
 
 Send nothing between dispatch and this report except forwarded questions.

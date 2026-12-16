@@ -1,5 +1,5 @@
 """Tests for the protected-path baseline (the user's uncommitted work under a protected path does not
-fail a Task), abandon needing the user's words, the hard cap on --keep-context, worklog.py and the
+fail a Task), abandon needing the user's words, the hard cap of Tasks per Claude context, worklog.py and the
 work-log part of the resume hook, and the ask hook (orchestrator-ask-hook.sh).
 
 Run:  python3 -m unittest discover -s scripts/tests
@@ -118,24 +118,21 @@ class TestAbandonNeedsTheUser(GuardBase):
         self.assertIn("--user-said", r.stderr)
 
 
-class TestKeepContextHardCap(GuardBase):
-    def test_keep_context_works_below_the_cap(self):
+class TestContextHardCap(GuardBase):
+    def test_a_claude_worker_below_the_cap_takes_the_task(self):
         self.seed_n(5)
-        r = self.to("term_w1", "--keep-context", "continues the previous Task")
+        r = self.to("term_w1")
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def test_keep_context_stops_at_the_cap(self):
+    def test_the_cap_has_no_override(self):
         self.seed_n(6)
-        r = self.to("term_w1", "--keep-context", "same deploy routine")
-        self.assertEqual(r.returncode, 8, r.stderr)
-        for want in ("hard cap 6", "fresh-worker.sh --terminal term_w1", "does not apply"):
-            self.assertIn(want, r.stderr)
+        for extra in ((), ("--role-override", "same deploy routine"), ("--send-busy", "it may queue"),
+                      ("--allow-overlap", "same files")):
+            r = self.to("term_w1", *extra)
+            self.assertEqual(r.returncode, 8, r.stderr)
+            for want in ("hard cap 6", "fresh-worker.sh --terminal term_w1"):
+                self.assertIn(want, r.stderr)
         self.assertFalse(os.path.exists(self.log))
-
-    def test_limit_cannot_be_raised_past_the_cap(self):
-        self.seed_n(6)
-        self.assertEqual(self.to("term_w1", "--max-per-context", "50").returncode, 2)
-        self.assertEqual(self.to("term_w1", env={"ORCH_MAX_TASKS_PER_CONTEXT": "50"}).returncode, 2)
 
     def test_other_agents_are_not_capped(self):
         self.seed_n(9, "term_w3")
@@ -226,7 +223,7 @@ class TestWorklog(GuardBase):
         r = sh(["bash", HOOK], self.tmp, {"CLAUDE_CONFIG_DIR": os.path.join(self.tmp, "cfg"),
                                           "ORCA_TERMINAL_HANDLE": "term_self"}, inp="{}")
         self.assertEqual(r.returncode, 0)
-        for want in ("ORCHESTRATOR ROLE ACTIVE", "--user-said", "frozen settle.sh", "project's memory", f"{WORKLOG}' search <words> --state '{self.state}'",
+        for want in ("ORCHESTRATOR ROLE ACTIVE", "--user-said", "only with settle.sh", "project's memory", f"{WORKLOG}' search <words> --state '{self.state}'",
                      "3 of 3 Tasks", "result: nút đã có, 12 test qua"):
             self.assertIn(want, r.stdout)
 

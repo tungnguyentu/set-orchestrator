@@ -1,6 +1,7 @@
 import json
-"""Tests for the tier guard and frontier acceptance in dispatch.sh, the model-to-tier table in
-orch_state.py, and the orchestrator resume hook. Orca is replaced by the fake CLI of the gate tests.
+"""Tests for the role guard and the dispatch rules of dispatch.sh, the flags that were removed, the
+model a state entry records, and the orchestrator resume hook. Orca is replaced by the fake CLI of the
+gate tests.
 
 Run:  python3 -m unittest discover -s scripts/tests
 """
@@ -16,25 +17,6 @@ ST = os.path.join(SCRIPTS, "orch_state.py")
 HOOK = os.path.join(SCRIPTS, "orchestrator-resume-hook.sh")
 
 
-class TestModelTier(unittest.TestCase):
-    def tier(self, model):
-        r = sh([PY, ST, "model-tier", model], SCRIPTS)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        return r.stdout.strip()
-
-    def test_mapping(self):
-        cases = {"haiku": "light", "claude-haiku-4-5": "light", "sonnet": "standard", "Claude Sonnet 5.5": "standard",
-                 "opus": "heavy", "claude-opus-4-1": "heavy", "fable": "frontier", "claude-fable-5-1": "frontier",
-                 "": "standard", "unknown": "standard", "gpt-5-codex": "standard", "grok-code": "standard"}
-        for model, want in cases.items():
-            with self.subTest(model=model):
-                self.assertEqual(self.tier(model), want)
-
-    def test_missing_argument_is_standard(self):
-        r = sh([PY, ST, "model-tier"], SCRIPTS)
-        self.assertEqual(r.stdout.strip(), "standard")
-
-
 class TierBase(base.DispatchBase):
     def setUp(self):
         super().setUp()
@@ -48,79 +30,92 @@ class TierBase(base.DispatchBase):
         ]
         wj(self.state, st)
 
-    TIERS = {"term_w2": "heavy", "term_w3": "frontier"}  # the tier of each worker's model in setUp
-
     def to(self, handle, *extra):
         return sh(["bash", os.path.join(SCRIPTS, "dispatch.sh"), "--from", "term_self", "--orca", self.orca,
                    "--to", handle, "--title", "fix app", "--spec-file", self.spec, "--goal", "fix it",
                    "--change", "edit a", "--ownership", "src/app.py", "--acceptance", "true",
-                   "--protected", "tests/", *(() if "--tier" in extra else ("--tier", self.TIERS.get(handle, "standard"))),
-                   *extra], self.repo, self.env)
+                   "--protected", "tests/", *extra], self.repo, self.env)
 
     def created_nothing(self):
         self.assertFalse(os.path.exists(self.log), "orca was called")
         self.assertEqual(rj(self.state)["dispatches"], [])
 
 
-class TestTierGuard(TierBase):
-    def test_match_goes_through_and_is_recorded(self):
-        r = self.to("term_w1", "--tier", "standard")
+class TestEntryModel(TierBase):
+    def test_the_entry_records_model_and_effort_and_no_tier(self):
+        r = self.to("term_w1")
         self.assertEqual(r.returncode, 0, r.stderr)
         e = self.entry()
-        self.assertEqual((e["tier"], e["model"], e["effort"]), ("standard", "sonnet", "medium"))
-        self.assertNotIn("tier_override", e)
+        self.assertEqual((e["model"], e["effort"]), ("sonnet", "medium"))
+        for key in ("tier", "tier_override", "gate_hash", "frontier_quote", "keep_context"):
+            self.assertNotIn(key, e)
         self.assertNotIn("WARNING", r.stderr)
 
-    def test_mismatch_exits_5_and_creates_nothing(self):
-        r = self.to("term_w1", "--tier", "heavy")
-        self.assertEqual(r.returncode, 5, r.stderr)
-        for want in ("'heavy'", "claude-1", "sonnet", "tier standard", "claude-2 (opus)"):
-            self.assertIn(want, r.stderr)
-        self.created_nothing()
-
-    def test_mismatch_with_no_matching_worker_lists_none(self):
-        r = self.to("term_w1", "--tier", "light")
-        self.assertEqual(r.returncode, 5)
-        self.assertIn("tier light: none", r.stderr)
-        self.created_nothing()
-
-    def test_override_lets_it_through_and_stores_reason(self):
-        r = self.to("term_w1", "--tier", "heavy", "--tier-override", "no opus worker is idle")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        e = self.entry()
-        self.assertEqual((e["tier"], e["model"], e["tier_override"]), ("heavy", "sonnet", "no opus worker is idle"))
-
-    def test_override_without_mismatch_is_not_recorded(self):
-        r = self.to("term_w1", "--tier", "standard", "--tier-override", "just in case")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("tier_override", self.entry())
-
-    def test_empty_override_is_bad_input(self):
-        r = self.to("term_w1", "--tier", "heavy", "--tier-override", "")
-        self.assertEqual(r.returncode, 2)
-        self.created_nothing()
-
-    def test_bad_tier_value_is_bad_input(self):
-        r = self.to("term_w1", "--tier", "gold")
-        self.assertEqual(r.returncode, 2)
-        self.created_nothing()
-
-    def test_unrecognized_model_counts_as_standard(self):
-        self.assertEqual(self.to("term_w4", "--tier", "standard", "--title", "plan-app",
-                                 "--ownership", "plans/app/outcome.md").returncode, 0)
-        self.assertEqual(self.entry()["tier"], "standard")
-
-    def test_tier_is_required(self):
-        r = self.to("term_w2", "--tier", "")
-        self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertIn("--tier light|standard|heavy|frontier is required", r.stderr)
-        self.created_nothing()
+    def test_any_worker_takes_a_build_task_whatever_its_model(self):
+        for handle, model in (("term_w2", "opus"), ("term_w3", "fable")):
+            r = self.to(handle, "--task", "task_" + model, "--allow-overlap", "both Tasks only exist in this test")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(rj(self.state)["dispatches"][-1]["model"], model)
 
     def test_state_roster_is_the_only_model_source(self):
-        # a handle that is not in the roster has no model, so its tier is unknown: refused, never "standard"
-        r = self.to("term_zz", "--tier", "standard")
-        self.assertEqual(r.returncode, 5)
-        self.assertIn("is not in roster[]", r.stderr)
+        # a handle that is not in the roster has no model: the entry records none
+        r = self.to("term_zz")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("model", self.entry())
+
+    def test_a_resend_keeps_the_model_and_effort(self):
+        self.assertEqual(self.to("term_w3").returncode, 0)
+        r = self.to("term_w3", "--task", "task_fake01", "--resend")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        e = self.entry()
+        self.assertEqual((e["model"], e["effort"]), ("fable", "high"))
+
+    def test_settle_keeps_the_model_in_the_entry(self):
+        self.assertEqual(self.to("term_w1").returncode, 0)
+        e = self.entry()
+        for i in ("1", "2", "3"):
+            sh([PY, os.path.join(SCRIPTS, "mark-item.py"), "--checklist", e["checklist"], "--id", i,
+                "--evidence", "src/app.py:1"], self.repo)
+        self.assertEqual(self.settle().returncode, 0)
+        e = self.entry()
+        self.assertEqual((e["status"], e["model"], e["effort"]), ("settled", "sonnet", "medium"))
+
+
+class TestRemovedFlags(TierBase):
+    """A flag of an older version fails at once with one sentence, so an open Run's orchestrator fixes its command."""
+
+    DISPATCH = ("--tier", "--tier-override", "--frontier-accepted", "--accept-gate-change", "--keep-context",
+                "--max-per-context")
+
+    def test_dispatch_names_the_removed_flag_and_creates_nothing(self):
+        for flag in self.DISPATCH:
+            for value in ((), ("standard",)):
+                with self.subTest(flag=flag, value=value):
+                    r = self.to("term_w1", flag, *value)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual(r.stderr.strip(), f"dispatch.sh: {flag} was removed in 1.0.58: drop the flag")
+        self.created_nothing()
+
+    def test_a_removed_skill_family_creates_nothing(self):
+        r = self.to("term_w1", "--family", "ce")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("'ce' is not ak, pstack or none", r.stderr)
+        st = rj(self.state)
+        st["skill_family"] = "superpowers"  # what a Run of an older version stored
+        wj(self.state, st)
+        r = self.to("term_w1")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("on.sh --skills", r.stderr)
+        self.created_nothing()
+        self.assertEqual(self.to("term_w1", "--family", "none").returncode, 0)
+
+    def test_settle_names_the_removed_flag_and_settles_nothing(self):
+        self.assertEqual(self.to("term_w1").returncode, 0)
+        r = sh(["bash", os.path.join(SCRIPTS, "settle.sh"), "--from", "term_self", "--task", "task_fake01",
+                "--orca", self.orca, "--no-report", "--allow-gate-change"], self.repo, self.env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(r.stderr.strip(), "settle.sh: --allow-gate-change was removed in 1.0.58: drop the flag")
+        self.assertEqual(self.entry()["status"], "active")
 
 
 class TestRoleGuard(TierBase):
@@ -239,16 +234,12 @@ class TestRoleGuard(TierBase):
         self.assertEqual(self.to("term_w2", "--title", "docs-readme", "--family", "pstack", "--task", "task_d",
                                  "--allow-overlap", "both Tasks only exist in this test").returncode, 0)
 
-    def test_long_task_keeps_a_decision_log_and_other_families_get_no_line(self):
-        self.assertEqual(self.to("term_w2", "--tier", "heavy", "--family", "pstack").returncode, 0)
-        self.assertIn("Long Task: keep a decision log with /show-me-your-work", self.brief())
-
-    def test_standard_task_and_other_family_get_no_kind_line(self):
-        self.assertEqual(self.to("term_w1", "--tier", "standard", "--family", "pstack").returncode, 0)
+    def test_build_task_and_other_family_get_no_kind_line(self):
+        self.assertEqual(self.to("term_w2", "--family", "pstack").returncode, 0)
         line = self.brief().split("Method skills you may invoke:")[1]
         self.assertNotIn("Task: ", line)
         self.assertEqual(len(line.split()), 7, line)  # the build skills once, in one spelling
-        self.assertEqual(self.to("term_w2", "--tier", "heavy", "--family", "ak", "--task", "task_a",
+        self.assertEqual(self.to("term_w1", "--family", "ak", "--task", "task_a",
                                  "--allow-overlap", "both Tasks only exist in this test").returncode, 0)
 
     def test_a_marked_planner_replaces_the_codex_default(self):
@@ -267,7 +258,7 @@ class TestRoleGuard(TierBase):
 
 
 class TestDispatchRules(TierBase):
-    """Rules that used to be prose only: Done-when count, retry rung, verify worker, overlap, pane."""
+    """Rules that used to be prose only: Done-when count, one retry, verify worker, overlap, pane."""
 
     def last(self):
         return rj(self.state)["dispatches"][-1]
@@ -279,7 +270,7 @@ class TestDispatchRules(TierBase):
         self.assertIn("(min 3)", r.stderr)
         self.created_nothing()
 
-    def test_retry_needs_the_failed_task_and_one_rung_up(self):
+    def test_retry_needs_the_failed_task_and_any_worker_takes_it(self):
         self.assertEqual(self.to("term_w1").returncode, 0)  # task_fake01 on sonnet/medium
         st = rj(self.state)
         st["dispatches"][0]["status"] = "verify_failed"
@@ -289,23 +280,10 @@ class TestDispatchRules(TierBase):
         st["roster"].append({"handle": "term_w5", "agent": "claude", "title": "claude-5", "model": "sonnet",
                              "effort": "medium"})
         wj(self.state, st)
-        r = self.to("term_w5", "--attempt", "2", "--retry-of", "task_fake01")
-        self.assertEqual(r.returncode, 5, r.stderr)
-        self.assertIn("retry on the same rung", r.stderr)
-        r = self.to("term_w2", "--attempt", "2", "--retry-of", "task_fake01")  # opus: one tier up
+        r = self.to("term_w5", "--attempt", "2", "--retry-of", "task_fake01")  # the model and effort that failed
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.last()["attempt"], self.last()["retry_of"]), (2, "task_fake01"))
-
-    def test_same_rung_retry_with_a_reason_is_recorded(self):
-        self.to("term_w1")
-        st = rj(self.state)
-        st["dispatches"][0]["status"] = "verify_failed"
-        st["roster"].append({"handle": "term_w5", "agent": "claude", "title": "claude-5", "model": "sonnet",
-                             "effort": "medium"})
-        wj(self.state, st)
-        r = self.to("term_w5", "--attempt", "2", "--retry-of", "task_fake01", "--tier-override", "the spec was wrong")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.last()["tier_override"], "the spec was wrong")
+        self.assertEqual((self.last()["model"], self.last()["effort"]), ("sonnet", "medium"))
 
     def test_verify_task_never_goes_back_to_its_implementer(self):
         self.to("term_w1")
@@ -347,80 +325,6 @@ class TestDispatchRules(TierBase):
         self.assertEqual(rj(self.state)["dispatches"], [])
         self.env["FAKE_ORCA_PANE"] = self.repo
         self.assertEqual(self.to("term_w1").returncode, 0)
-
-
-class TestFrontierGuard(TierBase):
-    QUOTE = "yes, use fable for this one"
-
-    def test_frontier_task_needs_no_acceptance(self):
-        r = self.to("term_w3", "--tier", "frontier")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        e = self.entry()
-        self.assertEqual((e["tier"], e["model"]), ("frontier", "fable"))
-        self.assertNotIn("frontier_quote", e)
-        self.assertNotIn("frontier_accepted", rj(self.state))
-
-    def test_fable_worker_without_tier_goes_through(self):
-        r = self.to("term_w3")
-        self.assertEqual(r.returncode, 0, r.stderr)
-
-    def test_accepted_flag_is_optional_and_stores_quote(self):
-        r = self.to("term_w3", "--tier", "frontier", "--frontier-accepted", self.QUOTE)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        rec = rj(self.state)["frontier_accepted"]["task_fake01"]
-        self.assertEqual(rec["quote"], self.QUOTE)
-        self.assertTrue(rec["at"])
-        e = self.entry()
-        self.assertEqual((e["tier"], e["model"], e["frontier_quote"]), ("frontier", "fable", self.QUOTE))
-
-    def test_fable_worker_with_another_tier_is_a_mismatch(self):
-        r = self.to("term_w3", "--tier", "standard")
-        self.assertEqual(r.returncode, 5, r.stderr)
-        self.created_nothing()
-        r = self.to("term_w3", "--tier", "standard", "--tier-override", "only idle worker")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.entry()["tier_override"], "only idle worker")
-
-    def test_frontier_task_on_non_fable_worker_needs_override(self):
-        r = self.to("term_w2", "--tier", "frontier")
-        self.assertEqual(r.returncode, 5, r.stderr)
-        self.created_nothing()
-        r = self.to("term_w2", "--tier", "frontier", "--tier-override", "no fable worker")
-        self.assertEqual(r.returncode, 0, r.stderr)
-
-    def test_prior_accept_record_with_task_id(self):
-        r = sh([PY, ST, "accept-frontier", self.state, "task_fake01", "--quote", self.QUOTE], self.repo)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        r = self.to("term_w3", "--tier", "frontier", "--task", "task_fake01")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.entry()["frontier_quote"], self.QUOTE)
-
-    def test_empty_quote_is_an_error(self):
-        for args in (["--quote", ""], ["--quote", "  "], []):
-            r = sh([PY, ST, "accept-frontier", self.state, "task_fake01", *args], self.repo)
-            self.assertEqual(r.returncode, 2, args)
-        self.assertNotIn("frontier_accepted", rj(self.state))
-        r = self.to("term_w3", "--tier", "frontier", "--frontier-accepted", "")
-        self.assertEqual(r.returncode, 2)
-        self.created_nothing()
-
-    def test_resend_keeps_tier_fields(self):
-        self.assertEqual(self.to("term_w3", "--tier", "frontier", "--frontier-accepted", self.QUOTE).returncode, 0)
-        r = self.to("term_w3", "--task", "task_fake01", "--resend")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        e = self.entry()
-        self.assertEqual((e["tier"], e["frontier_quote"]), ("frontier", self.QUOTE))
-
-    def test_settle_keeps_tier_data_in_the_entry(self):
-        self.assertEqual(self.to("term_w1", "--tier", "heavy", "--tier-override", "no opus").returncode, 0)
-        e = self.entry()
-        for i in ("1", "2", "3"):
-            sh([PY, os.path.join(SCRIPTS, "mark-item.py"), "--checklist", e["checklist"], "--id", i,
-                "--evidence", "src/app.py:1"], self.repo)
-        self.assertEqual(self.settle().returncode, 0)
-        e = self.entry()
-        self.assertEqual((e["status"], e["tier"], e["model"], e["tier_override"]),
-                         ("settled", "heavy", "sonnet", "no opus"))
 
 
 class TestResumeHook(unittest.TestCase):
@@ -498,8 +402,9 @@ class TestResumeHook(unittest.TestCase):
                    dispatches=[{"task_id": "t9", "status": "active", "base_title": "claude-1", "tier": "standard"}])
         out = self.run_hook()
         for want in ("Your workers in this pane (2)", "- claude-1 (claude, sonnet): term_w1",
-                     "- agy-2 (antigravity, model unknown): term_w2", "- t9 on claude-1 (tier standard)"):
+                     "- agy-2 (antigravity, model unknown): term_w2", "- t9 on claude-1"):
             self.assertIn(want, out)
+        self.assertNotIn("(tier", out)  # the tier key of an older entry is not printed
 
     def test_no_roster_and_no_open_dispatch_lists_neither(self):
         self.state(dispatches=[{"task_id": "t2", "status": "settled"}])

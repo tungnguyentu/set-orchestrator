@@ -2,7 +2,7 @@
 # Run every step of `on` that needs no decision from the user, and print what is left.
 #
 # Usage:
-#   on.sh [--from <handle>] [--objective "<text>"] [--skills ak|ce|superpowers|pstack|none]
+#   on.sh [--from <handle>] [--objective "<text>"] [--skills ak|pstack|none]
 #         [--orca <exe>] [--dry-run]
 #
 # It confirms Orca is up, finds this session's handle and pane, binds or creates the Run, lists the
@@ -13,7 +13,7 @@
 # install-worker-contract.sh, verify_skill.py.
 #
 # Idempotent: on an existing state file it keeps dispatches[], requests[], questions[], opened[],
-# autocompact[], the gate, the frontier acceptances, the context resets and the start time, merges
+# autocompact[], the context resets and the start time, merges
 # roster[] by handle so a worker's model, effort and role survive, and reports "resumed": true.
 # A resume trusts the state file over a thin answer from Orca: when run-current names no Run the
 # stored run_id is kept and none is created, a listing with no worker keeps the stored roster, and
@@ -49,7 +49,7 @@ while [ $# -gt 0 ]; do
     *) die "unknown argument $1" ;;
   esac
 done
-case "$SKILLS" in ''|ak|ce|superpowers|pstack|none) ;; *) die "--skills must be ak, ce, superpowers, pstack or none" ;; esac
+case "$SKILLS" in ''|ak|pstack|none) ;; *) die "--skills must be ak, pstack or none (got '$SKILLS')" ;; esac
 [ -n "$ORCA" ] || ORCA="$(python3 "$ST" orca-exe)"  # the lookup every script shares
 
 # ---- 1. Orca is up ----
@@ -115,12 +115,12 @@ PLAN="$(printf '%s' "$ROSTER_JSON" | python3 "$HERE/roles.py" plan --roster - --
 # ---- 6. skill family ----
 CFG="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 OLD_FAMILY=""; [ "$SKILLS_GIVEN" = 1 ] || OLD_FAMILY="$(stored skill_family)"
+# a Run set up with a family that no longer exists gets the family this machine has
+case "$OLD_FAMILY" in ''|ak|pstack|none) ;; *) echo "on.sh: skill family '$OLD_FAMILY' is no longer supported; detecting the family again" >&2; OLD_FAMILY="" ;; esac
 if [ -n "$SKILLS" ]; then FAMILY="$SKILLS"
 elif [ -n "$OLD_FAMILY" ]; then FAMILY="$OLD_FAMILY"   # a resumed Run keeps the family it was set up with
 elif compgen -G "$CFG/plugins/cache/*/pstack" >/dev/null 2>&1 || [ -d "$CFG/skills/poteto-mode" ]; then FAMILY=pstack
 elif [ -d "$CFG/skills/ak-cook" ]; then FAMILY=ak
-elif compgen -G "$CFG/plugins/cache/*/compound-engineering" >/dev/null 2>&1; then FAMILY=ce
-elif compgen -G "$CFG/plugins/cache/*/superpowers" >/dev/null 2>&1; then FAMILY=superpowers
 else FAMILY=none
 fi
 
@@ -218,7 +218,7 @@ if missing:
                "command you will run, wait for one yes, then: bash "
                f"'{here}/open-agents.sh' --pane '{pane}' --open {plan.get('open_spec') or ''} --next <n> "
                f"--state '{state}'. It records each new handle in opened[] and roster[]; rerun on.sh.")
-# dispatch.sh refuses a worker whose model roster[] does not record (its tier would be a guess)
+# the entry of a Task records the worker's model and effort only when roster[] holds them
 try:
     with open(state, encoding="utf-8") as f:
         rows = json.load(f).get("roster")
@@ -230,7 +230,7 @@ no_model = [r for r in rows if isinstance(r, dict) and r.get("handle") and not s
 if no_model:
     nxt.append("Workers with no model in roster[]: "
                + ", ".join(f"{r.get('title') or r['handle']} ({r['handle']})" for r in no_model)
-               + ". dispatch.sh refuses them until it is recorded. Read each worker's model and effort from its "
+               + ". The report names the model of a Task only when it is recorded. Read each worker's model and effort from its "
                "status line, then run: " + "; ".join(
                    f"python3 '{here}/orch_state.py' roster-set '{state}' {r['handle']} --model <model> "
                    "[--effort <effort>]" for r in no_model)
@@ -241,7 +241,7 @@ nxt.append("Auto-compact: for every Claude worker, terminal wait --for tui-idle,
 nxt.append("Rename the tabs: this session to 'orchestrator', every worker to <agent>-<n> in roster order, and "
            "store each title in its roster[] entry.")
 if plan.get("evaluator"):
-    nxt.append("Check the evaluator yourself: is it the only worker of a tier that implement Tasks need (the only "
+    nxt.append("Check the evaluator yourself: is it the only worker on a model that implement Tasks need (the only "
                "opus worker, say)? Then mark another worker with roster-set --role evaluator and say so.")
 if hooks.split():
     nxt.append("Name these missing hooks to the user once: " + ", ".join(hooks.split()) +

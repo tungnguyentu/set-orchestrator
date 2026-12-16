@@ -244,16 +244,33 @@ class TestOnTrustsTheStateFile(OnBase):
         self.assertTrue(any("listed no worker agent" in n for n in out["next"]), out["next"])
 
     def test_a_resume_keeps_the_skill_family_unless_skills_says_otherwise(self):
-        r = subprocess.run(["bash", ON, "--from", "term_self", "--orca", self.orca, "--skills", "ce"],
+        r = subprocess.run(["bash", ON, "--from", "term_self", "--orca", self.orca, "--skills", "ak"],
                            cwd=self.repo, capture_output=True, text=True, env=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(rj(self.state)["skill_family"], "ce")
+        self.assertEqual(rj(self.state)["skill_family"], "ak")
         r = subprocess.run(["bash", ON, "--from", "term_self", "--orca", self.orca],
                            cwd=self.repo, capture_output=True, text=True,
                            env=dict(self.env, FAKE_RUN="run_new01"))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(r.stdout)["skill_family"], "ce")
+        self.assertEqual(json.loads(r.stdout)["skill_family"], "ak")
         self.assertEqual(self.ok("--skills", "none", env={"FAKE_RUN": "run_new01"})["skill_family"], "none")
+
+    def test_a_removed_skill_family_is_refused_and_a_stored_one_is_detected_again(self):
+        for family in ("ce", "superpowers"):
+            r = subprocess.run(["bash", ON, "--from", "term_self", "--orca", self.orca, "--skills", family],
+                               cwd=self.repo, capture_output=True, text=True, env=self.env)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("ak, pstack or none", r.stderr)
+        self.ok("--skills", "none")
+        st = rj(self.state)
+        st["skill_family"] = "ce"  # what a Run of an older version stored
+        with open(self.state, "w") as f:
+            json.dump(st, f)
+        r = subprocess.run(["bash", ON, "--from", "term_self", "--orca", self.orca],
+                           cwd=self.repo, capture_output=True, text=True, env=dict(self.env, FAKE_RUN="run_new01"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("'ce' is no longer supported", r.stderr)
+        self.assertIn(json.loads(r.stdout)["skill_family"], ("ak", "pstack", "none"))
 
     def chat(self, cwd, **env):
         """on.sh from an Orca chat tab: the listing holds no terminal of this handle, so no pane."""

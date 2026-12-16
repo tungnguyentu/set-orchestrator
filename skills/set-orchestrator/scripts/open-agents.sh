@@ -10,7 +10,7 @@
 #   --state  the orchestrator's state file: each terminal created goes into opened[] (so `off` closes it),
 #            and each one that came up into roster[] with its agent, title, model and effort (orch_state.py
 #            opened-add, under the state lock). A missing file is exit 2 before anything opens. An agent other
-#            than Claude opened without @model gets model "unknown" (standard tier). A Claude agent opened
+#            than Claude opened without @model gets model "unknown". A Claude agent opened
 #            without @model gets no model: record it with orch_state.py roster-set before its first dispatch.
 # Orca executable: --orca, else orch_state.py orca-exe (the lookup every script shares).
 # Prints one JSON object per line: {"handle","agent","title","ok","error","model","effort"}.
@@ -125,7 +125,7 @@ for item in "${items[@]}"; do
       got="$("$ORCA" terminal show --terminal "$h" --json 2>/dev/null | json_field result.terminal.agentIdentity)"
       [ -n "$got" ] && break; sleep 2
     done
-    # roster model: dispatch.sh needs one. Another agent opened without @model is "unknown" (standard tier);
+    # roster model: the report names it. Another agent opened without @model is "unknown";
     # a Claude agent's model is read from its status line and recorded with roster-set (on.sh names the command)
     rmodel="$model"; [ -n "$rmodel" ] || [ "$want" = claude ] || rmodel=unknown
     if [ "$got" = "$want" ]; then record "$h" "$want" "$title" "$rmodel" "$effort"; emit "$h" "$want" "$title" 1 "" "$model" "$effort"

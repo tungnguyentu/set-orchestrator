@@ -2,7 +2,7 @@
 
 `ORCA` is the resolved Orca executable (SKILL.md section 0). Each script's header lists its flags and exit codes.
 
-## `on [objective] [--from <handle>] [--open <agent>[:<count>][@<model>[/<effort>]],...] [--skills ak|ce|superpowers|pstack|none]`
+## `on [objective] [--from <handle>] [--open <agent>[:<count>][@<model>[/<effort>]],...] [--skills ak|pstack|none]`
 
 1. Run `bash scripts/on.sh [--from <handle>] [--objective "<text>"] [--skills <family>]`. `--dry-run` shows the plan first. On exit 3 (no self handle), run `bash scripts/self-handle.sh` and follow its message.
    - Never pick a handle by tab title alone. Tell the user which handle you use.
@@ -30,7 +30,7 @@ Outside an Orca terminal, `run-create`, `run-current`, `send`, `reply`, `task-cr
 
 ## `status`
 
-Read the state file of this self handle. A fresh session outside Orca does not know the handle: `ls "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/"`. One file means that handle. Several files mean you ask the user. Then run `python3 scripts/orch_state.py bind-pending <state>`. Compaction and a resume keep the Claude session id, so the guard hook and the Stop wait check stay on. After `/clear` the `SessionEnd` entry of the ask hook carries the binding over. Without that entry they are off until `status`, `on` or the next dispatch runs. When `<pane path>/plans/handoffs/session-handoff.md` is newer than the state file's `started`, read it first. Then run `run-current [--from $SELF]`, `ORCA orchestration worker-list --run <run_id> --json` and the roster. Print the Run, the pane, active and settled dispatches, and who owes a decision. Settle old open dispatches with the frozen `settle.sh` before you dispatch. Use `orch_state.py abandon` only for a Task the user gave up. When the state file is missing, say that the role is not active.
+Read the state file of this self handle. A fresh session outside Orca does not know the handle: `ls "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/"`. One file means that handle. Several files mean you ask the user. Then run `python3 scripts/orch_state.py bind-pending <state>`. Compaction and a resume keep the Claude session id, so the guard hook and the Stop wait check stay on. After `/clear` the `SessionEnd` entry of the ask hook carries the binding over. Without that entry they are off until `status`, `on` or the next dispatch runs. When `<pane path>/plans/handoffs/session-handoff.md` is newer than the state file's `started`, read it first. Then run `run-current [--from $SELF]`, `ORCA orchestration worker-list --run <run_id> --json` and the roster. Print the Run, the pane, active and settled dispatches, and who owes a decision. Settle old open dispatches with `settle.sh` before you dispatch. Use `orch_state.py abandon` only for a Task the user gave up. When the state file is missing, say that the role is not active.
 
 ## `off`
 

@@ -1,5 +1,5 @@
 """Tests for the one-open-dispatch-per-terminal guard, orch_state.py abandon, the fresh-context guard
-(context_resets, tasks-since-reset, --max-per-context, --keep-context) and fresh-worker.sh.
+(context_resets, tasks-since-reset, the cap of 6 Tasks per Claude context) and fresh-worker.sh.
 Orca is replaced by the fake CLI of the gate tests (it can create the handoff file on request).
 
 Run:  python3 -m unittest discover -s scripts/tests
@@ -39,7 +39,7 @@ class GuardBase(base.DispatchBase):
         return sh(["bash", os.path.join(SCRIPTS, "dispatch.sh"), "--from", "term_self", "--orca", self.orca,
                    "--to", handle, "--title", "fix app", "--spec-file", self.spec, "--goal", "fix it",
                    "--change", "edit a", "--ownership", "src/app.py", "--acceptance", "true",
-                   "--protected", "tests/", *(() if "--tier" in extra else ("--tier", "standard")), *extra],
+                   "--protected", "tests/", *extra],
                   self.repo, {**self.env, **(env or {})})
 
     def seed(self, *entries):
@@ -104,18 +104,18 @@ class TestOpenDispatchGuard(GuardBase):
         self.seed(seed_entry("t_a", "term_w2", "active"), seed_entry("t_b", "term_w1", "settled"),
                   seed_entry("t_c", "term_w1", "verify_failed"), seed_entry("t_d", "term_w1", "send_failed"),
                   seed_entry("t_e", "term_w1", "dispatch_failed"), seed_entry("t_f", "term_w1", "abandoned"))
-        r = self.to("term_w1", "--max-per-context", "6")  # settled and abandoned Tasks still count for the context
+        r = self.to("term_w1")  # settled and abandoned Tasks still count for the context: 4 of 6
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_input_errors_come_before_the_guard(self):
         self.seed(seed_entry("t_a", "term_w1", "active"))
-        r = self.to("term_w1", "--tier", "gold")
+        r = self.to("term_w1", "--role-override", "")
         self.assertEqual(r.returncode, 2)
 
-    def test_guard_comes_before_context_and_tier_guards(self):
+    def test_guard_comes_before_the_context_guard(self):
         self.seed(seed_entry("t_a", "term_w1", "active"))
-        self.seed_n(3)
-        r = self.to("term_w1", "--tier", "heavy")
+        self.seed_n(6)
+        r = self.to("term_w1")
         self.assertEqual(r.returncode, 7)
 
     def test_resend_is_not_blocked_by_its_own_entry(self):
@@ -245,68 +245,29 @@ class TestTasksSinceReset(GuardBase):
 
 
 class TestContextGuard(GuardBase):
-    def test_fourth_task_is_refused(self):
-        self.seed_n(3)
+    def test_seventh_task_is_refused(self):
+        self.seed_n(6)
         r = self.to("term_w1")
         self.assertEqual(r.returncode, 8, r.stderr)
-        for want in ("claude-1", "3 Tasks", "limit 3", "fresh-worker.sh --terminal term_w1", "--keep-context"):
+        for want in ("claude-1", "6 Tasks", "hard cap 6", "fresh-worker.sh --terminal term_w1", "No flag lifts"):
             self.assertIn(want, r.stderr)
+        self.assertNotIn("--keep-context", r.stderr)
         self.assertFalse(os.path.exists(self.log), "orca was called")
-        self.assertEqual(len(rj(self.state)["dispatches"]), 3)
+        self.assertEqual(len(rj(self.state)["dispatches"]), 6)
 
-    def test_third_task_still_goes_through(self):
-        self.seed_n(2)
-        self.assertEqual(self.to("term_w1").returncode, 0)
+    def test_fourth_to_sixth_task_still_go_through(self):
+        for n, handle in ((3, "term_w1"), (5, "term_w2")):
+            self.seed_n(n, handle)
+            r = self.to(handle, "--ownership", f"src/{handle}.py")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("keep_context", self.last())
 
-    def test_keep_context_passes_and_is_stored(self):
+    def test_the_old_limit_variable_changes_nothing(self):
         self.seed_n(3)
-        r = self.to("term_w1", "--keep-context", "continues the previous Task")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.last()["keep_context"], "continues the previous Task")
-
-    def test_empty_keep_context_is_bad_input(self):
-        self.seed_n(3)
-        r = self.to("term_w1", "--keep-context", "")
-        self.assertEqual(r.returncode, 2)
-        self.assertFalse(os.path.exists(self.log))
-
-    def test_keep_context_below_the_limit_is_stored_too(self):
-        r = self.to("term_w1", "--keep-context", "same files")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.last()["keep_context"], "same files")
-
-    def test_no_keep_context_key_by_default(self):
-        self.assertEqual(self.to("term_w1").returncode, 0)
-        self.assertNotIn("keep_context", self.last())
-
-    def test_max_per_context_flag(self):
-        self.seed_n(3)
-        self.assertEqual(self.to("term_w1", "--max-per-context", "4").returncode, 0)
-        self.seed_n(2, "term_w2")
-        r = self.to("term_w2", "--max-per-context", "2")
-        self.assertEqual(r.returncode, 8, r.stderr)
-        self.assertIn("limit 2", r.stderr)
-
-    def test_env_limit_and_flag_wins(self):
-        self.seed_n(3)
-        self.assertEqual(self.to("term_w1", env={"ORCH_MAX_TASKS_PER_CONTEXT": "1"}).returncode, 8)
-        self.assertEqual(self.to("term_w1", "--max-per-context", "5", env={"ORCH_MAX_TASKS_PER_CONTEXT": "1"}).returncode, 0)
-        st = rj(self.state)
-        for d in st["dispatches"]:
-            d["status"] = "settled"
-        wj(self.state, st)
-        r = self.to("term_w1", "--max-per-context", "2", env={"ORCH_MAX_TASKS_PER_CONTEXT": "6"})
-        self.assertEqual(r.returncode, 8, r.stderr)
-        self.assertEqual(self.to("term_w1", env={"ORCH_MAX_TASKS_PER_CONTEXT": "6"}).returncode, 0)
-
-    def test_bad_limit_is_bad_input(self):
-        for bad in ("0", "-1", "x", "", "1.5", "7"):
-            with self.subTest(flag=bad):
-                self.assertEqual(self.to("term_w1", "--max-per-context", bad).returncode, 2)
-        for bad in ("0", "abc", "9"):
-            with self.subTest(env=bad):
-                self.assertEqual(self.to("term_w1", env={"ORCH_MAX_TASKS_PER_CONTEXT": bad}).returncode, 2)
-        self.assertFalse(os.path.exists(self.log))
+        self.assertEqual(self.to("term_w1", env={"ORCH_MAX_TASKS_PER_CONTEXT": "1"}).returncode, 0)
+        self.seed_n(5, "term_w2")
+        self.seed(seed_entry("one_more", "term_w2", "settled"))
+        self.assertEqual(self.to("term_w2", env={"ORCH_MAX_TASKS_PER_CONTEXT": "50"}).returncode, 8)
 
     def test_non_claude_worker_is_not_checked(self):
         self.seed_n(6, "term_w3")
@@ -314,17 +275,16 @@ class TestContextGuard(GuardBase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_agent_comes_from_the_roster_before_the_flag(self):
-        self.seed_n(3)
+        self.seed_n(6)
         self.assertEqual(self.to("term_w1", "--agent", "codex").returncode, 8)
 
     def test_agent_flag_is_used_without_a_roster_entry(self):
-        self.seed_n(3, "term_zz")
+        self.seed_n(6, "term_zz")
         self.assertEqual(self.to("term_zz", "--agent", "claude").returncode, 8)
-        # a handle outside the roster has no model: the tier guard needs an override for it
-        self.assertEqual(self.to("term_zz", "--agent", "codex", "--tier-override", "opened by hand").returncode, 0)
+        self.assertEqual(self.to("term_zz", "--agent", "codex").returncode, 0)
 
     def test_count_restarts_after_context_reset(self):
-        self.seed_n(3)
+        self.seed_n(6)
         self.assertEqual(self.to("term_w1").returncode, 8)
         r = self.orch("context-reset", self.state, "term_w1", "--handoff", "/h.md")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -332,16 +292,10 @@ class TestContextGuard(GuardBase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_resend_is_not_counted_twice(self):
-        self.seed_n(2)
-        self.assertEqual(self.to("term_w1").returncode, 0)  # the third Task
+        self.seed_n(5)
+        self.assertEqual(self.to("term_w1").returncode, 0)  # the sixth Task
         r = self.to("term_w1", "--task", "task_fake01", "--resend")
         self.assertEqual(r.returncode, 0, r.stderr)
-
-    def test_guard_comes_before_tier_and_frontier(self):
-        self.seed_n(3)
-        self.assertEqual(self.to("term_w1", "--tier", "heavy").returncode, 8)
-        self.assertEqual(self.to("term_w1", "--tier", "frontier").returncode, 8)
-
 
 class FreshBase(GuardBase):
     def setUp(self):
@@ -397,7 +351,7 @@ class TestFreshWorker(FreshBase):
         self.assertTrue(rec["at"])
 
     def test_the_reset_restarts_the_task_count(self):
-        self.seed_n(3)
+        self.seed_n(6)
         self.assertEqual(self.to("term_w1").returncode, 8)
         self.assertEqual(self.fresh().returncode, 0)
         os.remove(self.log)
@@ -452,8 +406,9 @@ class TestFreshWorker(FreshBase):
         out = json.loads(r.stdout.strip().splitlines()[-1])
         self.assertEqual((out["model"], out["effort"]), ("opus", "high"))
         self.assertIn("term_w1", rj(self.state)["context_resets"])
-        # the next Task sees the new model as the worker's tier
-        self.assertEqual(self.to("term_w1", "--tier", "heavy").returncode, 0)
+        # the next Task records the new model
+        self.assertEqual(self.to("term_w1").returncode, 0)
+        self.assertEqual((self.last()["model"], self.last()["effort"]), ("opus", "high"))
 
     def test_model_alone_keeps_the_effort(self):
         r = self.fresh("--model", "opus")

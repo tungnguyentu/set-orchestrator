@@ -195,7 +195,7 @@ class TestGuardDoesNotBlock(GuardBase):
         for cmd in ("orca orchestration check --terminal term_self --json",
                     "orca terminal wait --terminal term_w1 --for tui-idle --timeout-ms 60000 --json",
                     "bash scripts/dispatch.sh --to term_w1 --title t --change 'then orchestration check --wait'",
-                    "bash scripts/fresh-worker.sh --terminal term_w1", "bash /x/gate/h/settle.sh --task t --from s",
+                    "bash scripts/fresh-worker.sh --terminal term_w1", "bash scripts/settle.sh --task t --from s",
                     "grep -n 'orchestration check --wait' SKILL.md",
                     "orca orchestration check --peek --json; echo --wait",
                     "echo 'unbalanced"):
@@ -603,7 +603,7 @@ class BusyBase(base.DispatchBase):
         return ["bash", os.path.join(SCRIPTS, "dispatch.sh"), "--from", "term_self", "--orca", self.orca,
                 "--to", "term_w1", "--title", "fix app", "--spec-file", self.spec, "--goal", "fix it",
                 "--change", "edit a", "--ownership", "src/app.py", "--acceptance", "true",
-                "--protected", "tests/", "--tier", "standard", *extra]
+                "--protected", "tests/", *extra]
 
     def go(self, *extra, busy=False, env=None):
         e = dict(self.env, **(env or {}))
@@ -719,7 +719,7 @@ class TestBusyTerminalRefused(BusyBase):
         env = dict(os.environ, **self.env)
         for k in ("ORCA_TERMINAL_HANDLE", "ORCA_CLI_COMMAND"):
             env.pop(k, None)
-        for flag in ("--send-busy", "--keep-context", "--tier-override"):
+        for flag in ("--send-busy", "--allow-overlap", "--role-override"):
             with self.subTest(flag=flag):
                 try:
                     r = subprocess.run(self.args(flag), cwd=self.repo, env=env, capture_output=True, text=True,

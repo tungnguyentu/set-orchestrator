@@ -12,7 +12,7 @@
 # Prints nothing and exits 0 when there is no handle, no readable state file, or no run_id.
 # It never fails the session. Read from the state file: run_id, pane_path, the roster (title,
 # agent, model, effort, handle of each worker, so the session still knows its workers) and the
-# dispatches still awaiting settlement (status dispatched or active: task id, worker, tier).
+# dispatches still awaiting settlement (status dispatched or active: task id, worker).
 # Then the open requests of the user and the questions they have not answered (requests[] and
 # questions[], written by orchestrator-ask-hook.sh), which a compaction summary turns into "done".
 # The newest open request comes first, then the oldest ones, 5 in all with the count of the rest.
@@ -85,14 +85,13 @@ try:
     if open_d:
         lines.append("Dispatches still open (wait for worker_done, then settle):")
         for d in open_d[:8]:
-            lines.append(f"- {short(d.get('task_id'), 40)} on {short(d.get('base_title'), 30) or short(d.get('terminal'))}"
-                         f" (tier {short(d.get('tier'), 12) or 'none'})")
+            lines.append(f"- {short(d.get('task_id'), 40)} on {short(d.get('base_title'), 30) or short(d.get('terminal'))}")
         if len(open_d) > 8:
             lines.append(f"- and {len(open_d) - 8} more in the state file")
-    lines.append("Closing rules: close a finished Task only with its frozen settle.sh (it runs the gate). "
+    lines.append("Closing rules: close a finished Task only with settle.sh (it runs the gate). "
                  "`orch_state.py abandon` gives a Task up and needs --user-said with the user's words; never "
                  "use it to close finished work. If settle.sh fails for a reason that is not the worker's, "
-                 "stop and tell the user. --keep-context stops at 6 Tasks per worker context; then run "
+                 "stop and tell the user. A Claude worker takes 6 Tasks per context; then run "
                  "fresh-worker.sh.")
     lines.append("Work log: what you already asked for and what came of it is on disk. Before you ask the "
                  "user whether something exists or was done, before you write a spec, and before you forward "

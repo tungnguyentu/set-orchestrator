@@ -4,7 +4,7 @@
 #
 # Usage:
 #   install-worker-contract.sh --pane <pane path> --skill <abs skill dir> \
-#     --family ak|ce|superpowers|pstack|none [--orca <exe>] [--force]
+#     --family ak|pstack|none [--orca <exe>] [--force]
 #
 # Method/Context lines come from the "Method and Context lines per skill family" table in
 # references/skill-families.md (single source of truth, data this script parses).
@@ -41,7 +41,7 @@ done
 [ -n "$SKILL" ] || SKILL="$(cd "$HERE/.." && pwd)"
 case "$SKILL" in /*) ;; *) die "--skill must be an absolute path" ;; esac
 [ -f "$SKILL/scripts/orca-done.sh" ] || die "not a set-orchestrator skill dir (no scripts/orca-done.sh): $SKILL"
-case "$FAMILY" in ak|ce|superpowers|pstack|none) ;; *) die "--family must be ak|ce|superpowers|pstack|none" ;; esac
+case "$FAMILY" in ak|pstack|none) ;; *) die "--family must be ak|pstack|none (got '$FAMILY')" ;; esac
 
 TEMPLATE="$SKILL/references/worker-contract.md"
 TABLE="$SKILL/references/skill-families.md"
@@ -79,9 +79,6 @@ for line in open(table, encoding="utf-8"):
 if family not in rows:
     sys.exit(f"install-worker-contract.sh: family {family!r} not found in table of {table}")
 method, context = rows[family]
-ref = re.fullmatch(r"Same as `([a-z]+)`\.?", context)
-if ref and ref.group(1) in rows:
-    context = rows[ref.group(1)][1]
 method_block = f"Skill family: `{family}`. {method} {TAIL}"
 context_block = context
 # Decisions the user already made live in Claude Code's project memory. Claude workers have it in

@@ -1,7 +1,7 @@
 """Tests for two ways a Task costs less than a full worker round:
 
-- orch_state.py method-lines: the brief names only the method skills the Task's kind and tier need, in the
-  one spelling the worker's agent reads, and none for a light Task;
+- orch_state.py method-lines: the brief names only the method skills the Task's kind needs, in the
+  one spelling the worker's agent reads, and none with --method none;
 - orch_state.py local-task: work the orchestrator's own subagent did without a worker (it changed no
   product file) is recorded, so the final report and the request ledger still account for it.
 
@@ -30,43 +30,35 @@ def names(out):
 
 
 class TestMethodLines(unittest.TestCase):
-    def pstack(self, title="fix save", tier="standard", agent="claude", plugin="1", *more):
-        code, out, err = lines("--family", "pstack", "--title", title, "--tier", tier, "--agent", agent,
+    def pstack(self, title="fix save", agent="claude", plugin="1", *more):
+        code, out, err = lines("--family", "pstack", "--title", title, "--agent", agent,
                                "--plugin", plugin, *more)
         self.assertEqual(code, 0, err)
         return out
 
-    def test_a_light_task_names_no_skill_and_says_to_work_directly(self):
-        out = self.pstack(tier="light")
+    def test_method_none_names_no_skill_and_says_to_work_directly(self):
+        out = self.pstack("fix save", "claude", "1", "--method", "none")
         self.assertEqual(names(out), [])
         self.assertEqual(len(out), 1, out)
         self.assertTrue(out[0].startswith("Method: work directly"), out)
         self.assertNotIn("/pstack:", out[0])
 
-    def test_a_standard_task_names_the_build_skills_once(self):
-        got = names(self.pstack())
+    def test_a_build_task_names_the_build_skills_once(self):
+        out = self.pstack()
+        self.assertEqual(len(out), 1, out)  # no line for a long Task any more
+        got = names(out)
         self.assertEqual(got, ["/pstack:poteto-mode", "/pstack:tdd", "/pstack:how", "/pstack:why", "/pstack:architect",
                                "/pstack:blast-radius", "/pstack:interrogate"])
 
-    def test_a_long_task_adds_the_decision_log(self):
-        for tier in ("heavy", "frontier"):
-            out = self.pstack(tier=tier)
-            self.assertIn("/pstack:show-me-your-work", names(out))
-            self.assertIn("/pstack:figure-it-out", names(out))
-            self.assertEqual(len(names(out)), 9)
-            self.assertTrue(any(ln.startswith("Long Task:") for ln in out), out)
-
-    def test_plan_verify_and_docs_tasks_get_their_own_skills_at_any_tier(self):
+    def test_plan_verify_and_docs_tasks_get_their_own_skills(self):
         for title, want, kind in (
             ("plan-import flow", ["in-your-own-words", "sharpen", "figure-it-out", "how", "why"], "Plan Task:"),
             ("verify-fix save", ["interrogate", "statechart", "benchmark-checklist", "how"], "Verify Task:"),
             ("docs-readme", ["technical-writing", "unslop", "how"], "Docs Task:"),
         ):
-            for tier in ("light", "heavy"):
-                out = self.pstack(title=title, tier=tier)
-                self.assertEqual(names(out), ["/pstack:" + n for n in want], (title, tier))
-                self.assertTrue(any(ln.startswith(kind) for ln in out), out)
-                self.assertFalse(any(ln.startswith("Long Task:") for ln in out), out)
+            out = self.pstack(title=title)
+            self.assertEqual(names(out), ["/pstack:" + n for n in want], title)
+            self.assertTrue(any(ln.startswith(kind) for ln in out), out)
 
     def test_the_title_matches_without_case(self):
         self.assertIn("/pstack:sharpen", names(self.pstack(title="Plan-Import")))
@@ -82,25 +74,25 @@ class TestMethodLines(unittest.TestCase):
         self.assertNotIn("/pstack:", " ".join(out))
 
     def test_method_sets_the_skills_of_one_task(self):
-        out = self.pstack("fix save", "light", "claude", "1", "--method", "correct, tdd")
+        out = self.pstack("fix save", "claude", "1", "--method", "correct, tdd")
         self.assertEqual(names(out), ["/pstack:correct", "/pstack:tdd"])
-        out = self.pstack("fix save", "heavy", "claude", "1", "--method", "none")
+        out = self.pstack("fix save", "claude", "1", "--method", "none")
         self.assertEqual(names(out), [])
         self.assertTrue(out[0].startswith("Method: work directly"))
-        out = self.pstack("verify-skill", "standard", "claude", "1", "--method", "create-verification-skill")
+        out = self.pstack("verify-skill", "claude", "1", "--method", "create-verification-skill")
         self.assertEqual(names(out), ["/pstack:create-verification-skill"])
 
     def test_an_unknown_method_skill_is_bad_input(self):
         for bad in ("swarm", "arena", "poteto-mode,nope", "", "/pstack:tdd extra"):
-            code, out, err = lines("--family", "pstack", "--title", "t", "--tier", "standard", "--agent", "claude",
+            code, out, err = lines("--family", "pstack", "--title", "t", "--agent", "claude",
                                    "--plugin", "1", "--method", bad)
             self.assertEqual(code, 2, bad)
             self.assertEqual(out, [])
             self.assertIn("--method", err)
 
     def test_another_family_gets_no_line(self):
-        for family in ("ak", "ce", "superpowers", "none"):
-            code, out, err = lines("--family", family, "--title", "fix", "--tier", "heavy", "--agent", "claude", "--plugin", "1")
+        for family in ("ak", "none"):
+            code, out, err = lines("--family", family, "--title", "fix", "--agent", "claude", "--plugin", "1")
             self.assertEqual((code, out), (0, []), err)
 
 

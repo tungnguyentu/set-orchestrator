@@ -298,7 +298,7 @@ class TestSlowAcceptanceWarning(base.DispatchBase):
         r = sh(["bash", os.path.join(SCRIPTS, "dispatch.sh"), "--from", "term_self", "--orca", self.orca,
                 "--to", "term_w1", "--title", title, "--spec-file", self.spec, "--goal", "fix it",
                 "--change", "edit a", "--ownership", "src/app.py", "--acceptance", SLEEP,
-                "--protected", "tests/", "--tier", "standard"], self.repo, self.env)
+                "--protected", "tests/"], self.repo, self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
         e = self.entry()
         for i in ("1", "2", "3"):
