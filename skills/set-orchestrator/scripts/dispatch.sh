@@ -34,7 +34,8 @@
 # its fixed part (src/**/*.py meets src/app.py).
 # Brief lines the script writes itself: "Branch: <current branch of the pane>", and "Git: commit your work on this
 # branch, do not push, never git add -A" (--no-commit: "Git: do not commit"). A verify- Task also gets a line that
-# says to be skeptical, use the product the way a user does, and pass or fail each item hard.
+# says to be skeptical, use the product the way a user does, and pass or fail each item hard, and a line that
+# says to compare the running application with each Request line and to name what is not done.
 # --no-commit: the entry records no_commit, and settle.sh's scope check then reads the pane's uncommitted files too.
 #
 # Request ledger: while the state file has a "requests" key (orchestrator-ask-hook.sh writes one
@@ -670,6 +671,7 @@ else
   echo "Git: commit your work on the current branch as you go, but do not push. Never git add -A: add only the paths you changed." >> "$BRIEF"
 fi
 [ "$IS_VERIFY" = 0 ] || echo "Verify: be skeptical. Use the product the way a user does (run it, open the screen, call the endpoint), not only the tests, and pass or fail each Done-when item hard: no partial pass." >> "$BRIEF"
+[ "$IS_VERIFY" = 0 ] || echo "Verify the request, not only the checklist: open the running application (the project's verify-<app> skill when it has one), compare what you see with each Request line above, and name every part of the request that is not done with --not-done. Change no product file." >> "$BRIEF"
 # pstack skills set disable-model-invocation: Claude Code lets a worker call one only when the message it
 # received holds the command as a separate word, so the brief names them. Every name costs the worker
 # context: orch_state.py method-lines picks the skills of this Task's kind and tier, none for a light Task.

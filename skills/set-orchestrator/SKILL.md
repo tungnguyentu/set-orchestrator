@@ -25,7 +25,7 @@ Without the resume hook (`on.sh` lists it in `hooks_missing`), run `status` afte
 - Look before you ask. Run `python3 scripts/worklog.py search <words>` before you ask whether something exists, write a spec, or forward a worker's question. Search the code with GitNexus or Serena, else `git log` and grep.
 - Outcome before Tasks. A short request that needs several Tasks gets a written outcome first: features, what stays out, shared decisions. It goes to `plans/<slug>/outcome.md` and is shown with the first wave.
 - Planner. Every analysis, plan and outcome goes to the planner (Codex by default) as a `plan-<title>` Task. Never you, never your subagent. The user decided this.
-- Verify with another model. A risky or multi-step Task gets a `verify-<title>` Task with `--deps` on it.
+- Every Task that changed code is verified. After its settle, dispatch `verify-<title>` with `--deps` on it to the evaluator. `settle.sh` prints the command. `request-close --done` refuses until that Task passed. Only the user's words lift it: `orch_state.py verify-waive`.
 - Old features still work. An implement Task's acceptance holds the new test and the touched modules' tests. It runs three times per Task, so keep it under about a minute. The full suite runs once, as the acceptance of `verify-regression-<run>`, the last Task of a Run. A change to shared code adds a Done-when item per caller.
 - No `verify-<app>` skill: dispatch `verification-skill-<app>` first, unasked, before any Task that changes what a user sees. Never only report it.
 - A mistake comes back a second time: stop repeating it in briefs. Dispatch a Task that makes it impossible or machine-caught (code, then a lint, type or test, then prose).

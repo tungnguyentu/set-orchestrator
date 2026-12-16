@@ -47,6 +47,12 @@
 # Recorded as verify.not_done, verify.worker_questions, verify.summary_flags, and verify.partial_accepted
 # or verify.follow_up.
 # A request is reported done only once those are settled too (orch_state.py request-close).
+# Verify: a passed Task records changes_code (true when it changed a file outside plans/ and .orca/ that is
+# not a .md file; read from scope-check.py's `changed`). A Task with changes_code holds its request open until
+# a verify-<title> Task with --deps on it passed: that settle writes verified_by {task, worker, agent, model, at}
+# into each dep. Files the worker left uncommitted in its own Ownership count as changed. A Task whose files
+# cannot be listed ("scope not checked") counts as a code change, unless its title starts with plan-, verify- or docs-. After a Task that changed code this script prints "NEXT ... dispatch verify-..." with the
+# evaluator's name. Only "orch_state.py verify-waive ... --user-said" lifts it.
 # Exit: verify-checklist's exit code (0 pass, 2 fail); 2 also for bad input, for files outside Ownership,
 # and for a worker's open items.
 # Not done here: the performance checklist and skill use
@@ -325,11 +331,20 @@ try:
     sc = json.loads(scope)
 except Exception:
     sc = None
+sys.path.insert(0, os.environ["ORCH_HERE"])
+import orch_state
 if isinstance(sc, dict):
+    if status == "settled" and isinstance(sc.get("changed"), list):  # what the verify rule reads
+        patch["changes_code"] = any(orch_state.is_product_file(f) for f in sc["changed"])
     patch["verify"]["scope_outside"] = [f.get("path") for f in sc.get("outside") or []]
     if scope_ok and sc.get("outside"):
         patch["verify"]["scope_accepted"] = scope_ok
     patch["verify"]["critical"] = [f.get("path") for f in sc.get("critical") or []]
+if not isinstance(sc, dict) and status == "settled":
+    # the Task's files could not be listed: not knowing is not a pass, so it counts as a code change
+    kind = orch_state.task_title(orch_state.find_entry(orch_state.load(state), task) or {}).strip().lower()
+    if not kind.startswith(("plan-", "verify-", "docs-")):
+        patch["changes_code"] = True
 if isinstance(g, dict):
     patch["verify"]["gate"] = {k: g.get(k) for k in ("ok", "hash", "errors", "warnings")}
 try:
@@ -344,9 +359,12 @@ if patch["verify"]["not_done"] or patch["verify"]["worker_questions"] or patch["
         patch["verify"]["partial_accepted"] = partial_ok
     if follow_up:
         patch["verify"]["follow_up"] = follow_up
-sys.path.insert(0, os.environ["ORCH_HERE"])
-import orch_state
 orch_state.upsert(state, patch)
+if status == "settled":
+    orch_state.record_verified(state, task)
+    line = orch_state.verify_next_line(orch_state.load(state), task)
+    if line:
+        print("settle.sh: " + line, file=sys.stderr)
 PY
 printf '%s\n' "$OUT"
 if [ "$RENAME" = 1 ] && [ -n "$TERM_H" ] && [ -n "$BASE" ]; then

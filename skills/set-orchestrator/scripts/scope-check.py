@@ -133,6 +133,8 @@ def main(argv):
             return 2
         if work:
             log.append(("uncommitted", work))
+    # work the worker left uncommitted in its own files still changed them: it counts for `changed` only
+    left = [] if entry.get("no_commit") else [f for f in uncommitted(pane) or [] if covers(own, f)]
     other = []  # Ownership of Tasks that could have committed in the same window
     for t, e in entries.items():
         if t == task or t not in recs:
@@ -145,20 +147,24 @@ def main(argv):
         if settled and str(e.get("started") or "") > settled:
             continue  # started after this Task was settled
         other += [(t, p) for p in patterns(recs[t]["ownership"])]
-    outside, others, inside, critical = {}, {}, 0, {}
+    outside, others, inside, critical, changed = {}, {}, 0, {}, set()
     for sha, files in log:
         for f in files:
             if CRITICAL.search(f) and (covers(own, f) or not any(covers([p], f) for _, p in other)):
                 critical.setdefault(f, sha)
             if covers(own, f):
                 inside += 1
+                changed.add(f)
             else:
                 owner = next((t for t, p in other if covers([p], f)), None)
                 (others if owner else outside).setdefault(f, owner or sha)
+                if not owner:
+                    changed.add(f)
     result = {"task": task, "base": base, "commits": n_commits, "inside": inside,
               "outside": [{"path": p, "commit": c} for p, c in sorted(outside.items())],
               "others": [{"path": p, "task": t} for p, t in sorted(others.items())],
-              "critical": [{"path": p, "commit": c} for p, c in sorted(critical.items())]}
+              "critical": [{"path": p, "commit": c} for p, c in sorted(critical.items())],
+              "changed": sorted(changed | set(left))}  # every file of this Task: inside its Ownership, or outside and nobody's
     if as_json:
         print(json.dumps(result, ensure_ascii=False))
         return 0

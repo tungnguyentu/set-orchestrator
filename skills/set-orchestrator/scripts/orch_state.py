@@ -21,6 +21,12 @@
                                                  Task: that is settle.sh; prints {"abandoned": N, "tasks": [...]}; exit 2 on
                                                  an empty reason or not exactly one selector. Never calls Orca and
                                                  never touches an entry in any other status
+  orch_state.py verify-waive STATE TASK --user-said "<the user's words>"
+                                                 record that the user said this Task needs no verify Task
+                                                 (verify_waived). Without it a Task that changed code holds its
+                                                 request open until a verify-<title> Task with --deps on it passed
+                                                 (settle.sh writes changes_code and verified_by). Exit 2 on empty
+                                                 words or an unknown Task. There is no other way around the verify
   orch_state.py allow-edit STATE --path "<path or glob>" --user-said "<the user's words>"
                                                  record that the user told the orchestrator to edit this file
                                                  itself: allow_edits[] = {path, user_said, at}, the path relative
@@ -1139,6 +1145,83 @@ def unresolved_items(state, task_id, entry, seen=None):
     return unresolved_items(state, fid, f, seen)
 
 
+def is_product_file(path):
+    """True for a file whose change must be verified: not a plan, not a note, not the pane's own records."""
+    p = str(path or "").strip().lstrip("./")
+    return bool(p) and not p.startswith(("plans/", ".orca/")) and not p.lower().endswith(".md")
+
+
+def needs_verify(entry):
+    """True while a settled Task changed code and nothing answers for it: no verify Task passed and the
+    user did not waive it. A verify Task is never verified itself. An entry settled before the field
+    existed has no changes_code and is not held back."""
+    return bool(entry.get("changes_code") is True and not entry.get("verified_by")
+                and not entry.get("verify_waived") and not is_verify_title(task_title(entry)))
+
+
+def record_verified(path, task_id):
+    """A verify Task passed: write verified_by into every Task its deps name. Returns those ids."""
+    hit = []
+
+    def mutate(state):
+        v = find_entry(state, task_id)
+        if v is None or v.get("status") != "settled" or not is_verify_title(task_title(v)):
+            return
+        row = roster_entry(state, v.get("terminal")) or {}
+        by = {"task": str(task_id), "worker": v.get("base_title") or row.get("title") or v.get("terminal"),
+              "agent": row.get("agent") or "", "model": v.get("model") or row.get("model") or "", "at": now_ts()}
+        for dep in dep_ids(v.get("deps")):
+            d = find_entry(state, dep)
+            if d is not None and str(dep) != str(task_id):
+                d["verified_by"] = by
+                hit.append(str(dep))
+    locked_update(path, mutate)
+    return hit
+
+
+def verify_waive(path, task_id, user_said):
+    """The user said this Task needs no verify Task: verify_waived = {user_said, at}."""
+    said = " ".join(str(user_said or "").split())
+    if not said:
+        raise ValueError('--user-said "<the user\'s words>" is required: only the user waives a verify')
+
+    def mutate(state):
+        d = find_entry(state, task_id)
+        if d is None:
+            raise ValueError(f"no dispatches[] entry for {task_id}")
+        d["verify_waived"] = {"user_said": said, "at": now_ts()}
+    locked_update(path, mutate)
+
+
+def verify_next_line(state, task_id):
+    """The line settle.sh prints after a Task that changed code passed: who verifies it, and how."""
+    d = find_entry(state, task_id)
+    if d is None or not needs_verify(d):
+        return ""
+    who = [str(r.get("title") or r.get("handle")) for r in roster_rows(state) if r.get("role") == "evaluator"]
+    title = re.sub(r"[^a-z0-9]+", "-", task_title(d).lower()).strip("-") or str(task_id)
+    return (f"NEXT {task_id} changed code: dispatch verify-{title} with --deps '[\"{task_id}\"]' to "
+            + (" or ".join(who) if who else "a worker that did not write it")
+            + ". The request is not closed as done before that Task passed.")
+
+
+def verify_stats(state):
+    """How much of the code-changing work was verified, by whom, and how often a verify Task failed."""
+    rows = [d for d in state.get("dispatches") or [] if isinstance(d, dict)]
+    code = [d for d in rows if d.get("changes_code") is True and d.get("status") == "settled"
+            and not is_verify_title(task_title(d))]
+    by_agent = {}
+    for d in code:
+        if d.get("verified_by"):
+            a = str((d["verified_by"] or {}).get("agent") or "unknown")
+            by_agent[a] = by_agent.get(a, 0) + 1
+    checks = [d for d in rows if is_verify_title(task_title(d))]
+    return {"changedCode": len(code), "verified": sum(1 for d in code if d.get("verified_by")),
+            "waived": sum(1 for d in code if d.get("verify_waived") and not d.get("verified_by")),
+            "notVerified": sum(1 for d in code if needs_verify(d)), "verifiedByAgent": by_agent,
+            "verifyTasks": len(checks), "verifyTasksFailed": sum(1 for d in checks if d.get("status") == "verify_failed")}
+
+
 def request_work(state, req):
     """(blockers, running, settled) of one request.
 
@@ -1159,6 +1242,9 @@ def request_work(state, req):
             blockers.append(f"{tid} has no entry in dispatches[]")
         elif d.get("status") == "settled":
             items = unresolved_items(state, cid, d)
+            if needs_verify(d):
+                items = items + [f"{cid} changed code and no verify Task passed for it: dispatch a verify-<title> "
+                                 f"Task with --deps '[\"{cid}\"]' to the evaluator and settle it"]
             blockers += items
             settled += 0 if items else 1
         elif d.get("status") not in GAVE_UP_STATUSES:
@@ -1550,6 +1636,7 @@ def request_stats(state):
         "openMinutesUnknown": unknown_close,
         "questionsWithoutCloseTime": sum(1 for q in qs if q.get("status") != "open"
                                          and not q.get("closed_at")),
+        "verify": verify_stats(state),
         "note": (f"Only the last {CLOSED_KEPT} closed requests are kept, so an older Run is not counted. "
                  "A request closed before closed_at existed counts in openMinutesUnknown."),
     }
@@ -1592,6 +1679,18 @@ def report_lines(state):
                     overrides.append(f"- {cell(d.get('task_id'))} {label}: {one_line(src[key], 300)}")
     out.append(f"Overrides and accepted reasons ({len(overrides)}):")
     out += overrides
+    code = [d for d in rows if d.get("changes_code") is True and d.get("status") == "settled"
+            and not is_verify_title(task_title(d))]
+    out.append(f"Verified ({len(code)} Task(s) changed code):")
+    for d in code:
+        by, waived = d.get("verified_by") or {}, d.get("verify_waived") or {}
+        if by:
+            how = f"verified by {cell(by.get('worker'))} ({cell(by.get('agent'))}, {cell(by.get('model'))}) in {cell(by.get('task'))}"
+        elif waived:
+            how = f"not verified, the user said: \"{one_line(waived.get('user_said'), 200)}\""
+        else:
+            how = "NOT verified"
+        out.append(f"- {cell(d.get('task_id'))} {cell(task_title(d))}: {how}")
     allowed = allowed_edits(state)
     out.append(f"Edits the user allowed ({len(allowed)}):")
     out += [f"- {one_line(e.get('path'), 200)} (the user said: \"{one_line(e.get('user_said'), 200)}\")" for e in allowed]
@@ -1982,6 +2081,23 @@ def main(argv):
         for d in open_dispatches(load(argv[2]), argv[3], ex):
             print(f"{d.get('task_id')} ({d.get('title') or 'no title yet'}), status {d.get('status')}, "
                   f"started {d.get('started') or 'unknown'}")
+        return 0
+    if cmd == "verify-waive":
+        said = argv[argv.index("--user-said") + 1] if "--user-said" in argv[3:] and argv.index("--user-said") + 1 < len(argv) else ""
+        try:
+            verify_waive(argv[2], argv[3] if len(argv) > 3 else "", said)
+        except ValueError as e:
+            print(f"verify-waive: {e}", file=sys.stderr)
+            return 2
+        print(json.dumps({"task": argv[3], "verify_waived": True}))
+        return 0
+    if cmd == "record-verified":
+        print(json.dumps({"verified": record_verified(argv[2], argv[3])}))
+        return 0
+    if cmd == "verify-next":
+        line = verify_next_line(load(argv[2]), argv[3])
+        if line:
+            print(line)
         return 0
     if cmd == "abandon":
         opts = {"--reason": None, "--task": None, "--terminal": None, "--user-said": None}
