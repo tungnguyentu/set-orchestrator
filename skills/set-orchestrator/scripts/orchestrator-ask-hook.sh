@@ -76,6 +76,7 @@ IFS= read -r -d '' SRC <<'PY'
 import hashlib, json, os, re, shlex, subprocess, sys
 
 state, here, me = sys.argv[1], sys.argv[2], sys.argv[3]
+CODEX = os.environ.get("ORCH_HOST") == "codex"  # set by the hook command that install-codex.sh writes
 try:
     d = json.loads(sys.stdin.read() or "{}")
     if not isinstance(d, dict):
@@ -117,6 +118,15 @@ def turn_tools(transcript):
             e = json.loads(raw)
         except Exception:
             continue
+        if isinstance(e, dict) and isinstance(e.get("payload"), dict):  # a Codex session file
+            kind = e["payload"].get("type")
+            if e.get("type") == "event_msg" and kind == "task_started":
+                break  # start of the turn
+            if e.get("type") == "response_item" and kind in ("custom_tool_call", "function_call", "local_shell_call"):
+                call = e["payload"]
+                out.append((str(call.get("name")), json.dumps(call.get("input") or call.get("arguments") or call.get("action"),
+                                                              ensure_ascii=False)))
+            continue
         content = (e.get("message") or {}).get("content")
         if e.get("type") == "user":
             if isinstance(content, str) or any(isinstance(b, dict) and b.get("type") == "text" for b in content or []):
@@ -148,7 +158,7 @@ def unread_answer(raw, transcript, session_id):
     if len(raw) < 200 or not (re.search(r"\d{2,}", raw) or "`" in raw):
         return ""
     tools = turn_tools(transcript)
-    if tools is None or any(name != "Poll" and "/ask-hook/" not in inp and not LEDGER_WRITE.search(inp)
+    if tools is None or any(name not in ("Poll", "wait") and "/ask-hook/" not in inp and not LEDGER_WRITE.search(inp)
                             for name, inp in tools):
         return ""
     try:
@@ -238,7 +248,9 @@ def wait_missing(tasks, session_id, block=True):
     tell whether a wait runs, so it returns ''. Only in the Claude session the state is bound to. With
     block=False it only clears the marker when a wait runs or nothing is open, and never blocks."""
     if not isinstance(tasks, list):
-        return ""
+        if not CODEX:
+            return ""
+        tasks = []  # Codex runs the wait in the foreground, so a turn that ends has no wait
     try:
         sys.path.insert(0, here)
         import orch_state
@@ -276,8 +288,10 @@ def wait_missing(tasks, session_id, block=True):
             return ""  # no marker, no block: never risk a loop
         names = ", ".join(f"{x.get('task_id')} ({x.get('base_title') or x.get('terminal') or 'no worker'})" for x in rows[:4])
         more = f" and {len(rows) - 4} more" if len(rows) > 4 else ""
+        how = ("Run the wait now as a normal command and end the turn only after it returns: " if CODEX else
+               "Start the wait as a background command (run_in_background: true), then end the turn: ")
         return (f"Open Dispatch: {names}{more}. Nothing waits for its worker_done, so this session would stop and miss "
-                "it. Start the wait as a background command (run_in_background: true), then end the turn: "
+                f"it. {how}"
                 f"{shlex.quote(orch_state.orca_exe())} orchestration check --wait --types \"worker_done,escalation,question\" "
                 f"--timeout-ms 540000 --terminal {me}")
     except Exception:

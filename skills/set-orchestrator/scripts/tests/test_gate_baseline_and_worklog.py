@@ -595,23 +595,32 @@ class TestInstallCodex(unittest.TestCase):
     def run_it(self, *args):
         return sh(["bash", os.path.join(SCRIPTS, "install-codex.sh"), *args], self.tmp, self.env)
 
-    def test_the_hook_goes_after_the_entries_already_there(self):
+    def test_each_hook_goes_after_the_entries_already_there(self):
         other = {"matcher": "startup", "hooks": [{"type": "command", "command": "true"}]}
+        mine = {"hooks": [{"type": "command", "command": "bash '/x/set-orchestrator/scripts/orchestrator-resume-hook.sh'"}]}
+        given = {"hooks": {"SessionStart": [mine, other], "Stop": [other], "Interrupt": [other]}}
         os.makedirs(self.home)
-        wj(self.hooks, {"hooks": {"SessionStart": [other], "Stop": [other]}})
+        wj(self.hooks, given)
         self.assertEqual(self.run_it().returncode, 0)
         self.assertTrue(os.path.islink(self.dest))
-        start = rj(self.hooks)["hooks"]["SessionStart"]
-        self.assertEqual(start[0], other)
-        self.assertEqual(start[1]["matcher"], "compact|resume")
-        self.assertIn("orchestrator-resume-hook.sh", start[1]["hooks"][0]["command"])
-        self.assertEqual(rj(self.hooks + ".bak-set-orchestrator")["hooks"]["SessionStart"], [other])
+        hooks = rj(self.hooks)["hooks"]
+        scripts = {"SessionStart": "orchestrator-resume-hook.sh", "UserPromptSubmit": "orchestrator-ask-hook.sh",
+                   "Stop": "orchestrator-ask-hook.sh", "PreToolUse": "orchestrator-guard-hook.sh"}
+        for event, script in scripts.items():
+            command = hooks[event][-1]["hooks"][0]["command"]
+            self.assertTrue(command.startswith("ORCH_HOST=codex bash "), command)
+            self.assertIn(os.path.join(self.dest, "scripts", script), command)
+        self.assertEqual(hooks["SessionStart"][:-1], [other])  # the entry of an older install is replaced
+        self.assertEqual((hooks["Stop"][0], hooks["Interrupt"]), (other, [other]))
+        self.assertEqual(hooks["SessionStart"][-1]["matcher"], "compact|resume")
+        self.assertEqual(hooks["PreToolUse"][-1]["matcher"], "Bash|apply_patch")
+        self.assertEqual(rj(self.hooks + ".bak-set-orchestrator"), given)
         before = rd(self.hooks)
         self.assertEqual(self.run_it().returncode, 0)  # a second run changes nothing
         self.assertEqual(rd(self.hooks), before)
         self.assertEqual(self.run_it("--uninstall").returncode, 0)
         self.assertFalse(os.path.lexists(self.dest))
-        self.assertEqual(rj(self.hooks)["hooks"], {"SessionStart": [other], "Stop": [other]})
+        self.assertEqual(rj(self.hooks)["hooks"], {"SessionStart": [other], "Stop": [other], "Interrupt": [other]})
 
     def test_the_installed_hook_prints_the_role_of_an_open_run(self):
         self.assertEqual(self.run_it().returncode, 0)
@@ -624,6 +633,7 @@ class TestInstallCodex(unittest.TestCase):
         out = subprocess.run(["bash", "-c", command], input='{"source": "compact"}', text=True,
                              capture_output=True, env={**os.environ, **env})
         self.assertIn("ORCHESTRATOR ROLE ACTIVE", out.stdout)
+        self.assertIn("$set-orchestrator status", out.stdout)
 
     def test_a_foreign_folder_and_a_broken_hooks_file_are_left_alone(self):
         os.makedirs(self.dest)

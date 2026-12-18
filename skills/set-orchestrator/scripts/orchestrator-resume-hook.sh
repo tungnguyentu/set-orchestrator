@@ -123,7 +123,11 @@ try:
                 lines.append(f"- [{str(r.get('at') or '')[:16]}] {text[:400]}{' ...' if len(text) > 400 else ''}")
     except Exception:
         pass
-    print("\n".join(lines))
+    text = "\n".join(lines)
+    import os
+    if os.environ.get("ORCH_HOST") == "codex":  # Codex calls a skill with "$", not "/"
+        text = text.replace("/set-orchestrator ", "$set-orchestrator ")
+    print(text)
 except Exception:
     pass
 PY

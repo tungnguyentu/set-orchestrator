@@ -50,11 +50,13 @@ STATE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/orchestrator/${ME//:/_}.json"
 [ -r "$STATE" ] || exit 0
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IFS= read -r -d '' SRC <<'PY'
-import fnmatch, json, os, sys
+import fnmatch, json, os, re, sys
 
 state, here = sys.argv[1], sys.argv[2]
 FILE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 ALLOWED_DIRS = ("plans", ".orca")  # see the header for where each comes from
+CODEX = os.environ.get("ORCH_HOST") == "codex"  # set by the hook command that install-codex.sh writes
+PATCH_FILE = re.compile(r"^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$", re.M)
 try:
     d = json.loads(sys.stdin.read() or "{}")
     with open(state, encoding="utf-8") as f:
@@ -62,7 +64,7 @@ try:
     if not isinstance(d, dict) or not isinstance(st, dict) or not st.get("run_id"):
         sys.exit(0)
     tool = d.get("tool_name")
-    if tool not in FILE_TOOLS + ("Bash",):
+    if tool not in FILE_TOOLS + ("Bash", "apply_patch"):
         sys.exit(0)
     ti = d.get("tool_input") if isinstance(d.get("tool_input"), dict) else {}
     sys.path.insert(0, here)
@@ -136,12 +138,12 @@ if tool == "Bash":
     background = bg is True or str(bg).lower() == "true"
     if len(command) > LARGE:
         plain = command.translate(orch_state.UNQUOTED)
-        if "orchestration" in plain and "--wait" in plain and not background:
+        if "orchestration" in plain and "--wait" in plain and not background and not CODEX:
             deny(f"This command is too large to check ({len(command)} characters) and names 'orchestration check "
                  "--wait'. This session is the orchestrator: run the wait as a command of its own with "
                  "run_in_background: true, and write a long text to a file with the Write tool.")
         sys.exit(0)
-    if orch_state.is_check_wait(command) and not background:
+    if orch_state.is_check_wait(command) and not background and not CODEX:  # Codex has no background command
         deny("This session is the orchestrator: run 'orchestration check --wait' only as a background command. In the "
              "foreground it holds the session for up to 9 minutes and dies at the 10-minute tool limit. Rerun the same "
              "command with run_in_background: true. The harness wakes this session when the wait returns.")
@@ -149,6 +151,13 @@ if tool == "Bash":
         rel = product_rel(written)
         if rel is not None:
             no_edit(rel, f"this command writes {rel if rel != '.' else 'files of the pane (a patch)'}, which is inside the pane")
+    sys.exit(0)
+if tool == "apply_patch":  # Codex: the patch text names every file it adds, changes, deletes or moves
+    patch = ti.get("command") if isinstance(ti.get("command"), str) else ""
+    for m in PATCH_FILE.finditer(patch):
+        rel = product_rel(m.group(1).strip())
+        if rel is not None:
+            no_edit(rel, f"{rel} is inside the pane")
     sys.exit(0)
 target = ti.get("file_path") or ti.get("notebook_path")
 if not isinstance(target, str) or not target.strip():

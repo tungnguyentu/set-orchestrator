@@ -169,7 +169,18 @@ A [Pi](https://pi.dev/) session in an Orca terminal can be the orchestrator too.
 
 ### Codex as the orchestrator
 
-A Codex session in an Orca terminal can be the orchestrator too. Run `bash skills/set-orchestrator/scripts/install-codex.sh` once. It links the skill into Codex's skill folder (`~/.codex/skills/set-orchestrator`). It also adds one `SessionStart` entry (matcher `compact|resume`) to `~/.codex/hooks.json` that runs `orchestrator-resume-hook.sh`, so the role survives Codex's compaction. The entry goes after the entries already there, because Codex keeps its trust of a hook by the hook's position. The first change saves a copy as `hooks.json.bak-set-orchestrator`. Codex skips a new hook until you trust it: run `/hooks` in a Codex session once. In Codex the commands are `$set-orchestrator on`, `status` and `off`. Differences from Claude Code: no check before a question reaches you, no guard against the orchestrator editing code, and the reminder names the command as `/set-orchestrator`. `install-codex.sh --uninstall` removes the link and the entry.
+A Codex session in an Orca terminal can be the orchestrator too. Run `bash skills/set-orchestrator/scripts/install-codex.sh` once. It links the skill into Codex's skill folder (`~/.codex/skills/set-orchestrator`) and adds four entries to `~/.codex/hooks.json`. Each entry runs one of the Claude Code hook scripts with `ORCH_HOST=codex`.
+
+| Event | Script | What it does in Codex |
+| --- | --- | --- |
+| `SessionStart` (`compact\|resume`) | `orchestrator-resume-hook.sh` | Prints the role reminder, so the role survives Codex's compaction. |
+| `UserPromptSubmit` | `orchestrator-ask-hook.sh` | Records the request, saves your words and looks up the work log. |
+| `Stop` | `orchestrator-ask-hook.sh` | Looks up the work log before a question reaches you. Blocks the end of a turn once while a Dispatch is open. |
+| `PreToolUse` (`Bash\|apply_patch`) | `orchestrator-guard-hook.sh` | Denies a patch or a shell write of product code inside the pane. |
+
+Each entry goes after the entries already there, because Codex keeps its trust of a hook by the hook's position. The first change saves a copy as `hooks.json.bak-set-orchestrator`. Codex skips a new hook until you trust it: run `/hooks` in a Codex session once. In Codex the commands are `$set-orchestrator on`, `status` and `off`.
+
+Differences from Claude Code. Codex has no background command, so the wait for workers runs as a normal blocking command and the guard allows it. The hooks read the tool calls of a turn from Codex's session file, and Codex does not promise to keep that format. When a later Codex changes it, the check that an answer with numbers looked something up stops, and the lookup before a question runs even after the turn read the work log. `/clear` does not carry the session binding over, so run `$set-orchestrator status` after it. `install-codex.sh --uninstall` removes the link and the entries.
 
 ### Optional hook: search before the orchestrator asks you
 
@@ -230,7 +241,7 @@ From then on, every implementation request goes through the dispatch loop: write
 | `skills/set-orchestrator/scripts/orch_state.py` | State file helpers: entries, `abandon`, `tasks-since-reset`, `context-reset`, `roster-set`, `planner`, `overlap`, `note-autocompact`, `follow-up-check`, and the ledger (`request-add`, `request-restate`, `request-close`, `request-reopen`, `request-list`, `request-check`, `request-link`, `question-add`, `question-close`, `question-list`, `ledger`), plus `on-write` for `on.sh`, `slow-acceptance` for the prompt hook, and `request-stats` for the ledger measurement. |
 | `skills/set-orchestrator/scripts/worklog.py` | Read-only work log of a pane: `recent`, `search <words>`, `show <task id>` over the stored briefs, state entries and worker reports, so the orchestrator can look up what it already did after a compact. `search` also lists the matching commits of the pane and the Tasks and commits that removed or hid something. |
 | `skills/set-orchestrator/scripts/install-pi.sh`, `scripts/pi-orchestrator-extension.ts` | Optional: make the skill usable from a Pi session (skill link plus an extension that does the hooks' work). |
-| `skills/set-orchestrator/scripts/install-codex.sh` | Optional: make the skill usable from a Codex session (skill link plus the `SessionStart` hook that keeps the role after compaction). |
+| `skills/set-orchestrator/scripts/install-codex.sh` | Optional: make the skill usable from a Codex session (skill link plus four hook entries in `~/.codex/hooks.json`). |
 | `skills/set-orchestrator/scripts/pstack-allow-model.sh` | Optional: removes `disable-model-invocation` from the installed pstack plugin's skills so Claude can invoke them without the command in the message. |
 | `skills/set-orchestrator/scripts/orchestrator-ask-hook.sh` | Optional `UserPromptSubmit` and `Stop` hook for the orchestrator session: runs `worklog.py search` on the user's prompt, and once before a question reaches the user. It also writes the ledger: one open request per prompt, one open question per question asked, and it prints both lists. |
 | `skills/set-orchestrator/scripts/report_flags.py` | The phrases that say a worker left work out, in English and Vietnamese, in one place. Also the scan `settle.sh` runs over a report's summary, its `doneSummary` and its step notes. |
