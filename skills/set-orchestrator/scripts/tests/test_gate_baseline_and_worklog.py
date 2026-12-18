@@ -581,5 +581,61 @@ class TestInstallPi(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.dest, "mine.txt")))
 
 
+class TestInstallCodex(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="orca-codex-")
+        self.home = os.path.join(self.tmp, "codex")
+        self.env = {"CODEX_HOME": self.home}
+        self.dest = os.path.join(self.home, "skills", "set-orchestrator")
+        self.hooks = os.path.join(self.home, "hooks.json")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_it(self, *args):
+        return sh(["bash", os.path.join(SCRIPTS, "install-codex.sh"), *args], self.tmp, self.env)
+
+    def test_the_hook_goes_after_the_entries_already_there(self):
+        other = {"matcher": "startup", "hooks": [{"type": "command", "command": "true"}]}
+        os.makedirs(self.home)
+        wj(self.hooks, {"hooks": {"SessionStart": [other], "Stop": [other]}})
+        self.assertEqual(self.run_it().returncode, 0)
+        self.assertTrue(os.path.islink(self.dest))
+        start = rj(self.hooks)["hooks"]["SessionStart"]
+        self.assertEqual(start[0], other)
+        self.assertEqual(start[1]["matcher"], "compact|resume")
+        self.assertIn("orchestrator-resume-hook.sh", start[1]["hooks"][0]["command"])
+        self.assertEqual(rj(self.hooks + ".bak-set-orchestrator")["hooks"]["SessionStart"], [other])
+        before = rd(self.hooks)
+        self.assertEqual(self.run_it().returncode, 0)  # a second run changes nothing
+        self.assertEqual(rd(self.hooks), before)
+        self.assertEqual(self.run_it("--uninstall").returncode, 0)
+        self.assertFalse(os.path.lexists(self.dest))
+        self.assertEqual(rj(self.hooks)["hooks"], {"SessionStart": [other], "Stop": [other]})
+
+    def test_the_installed_hook_prints_the_role_of_an_open_run(self):
+        self.assertEqual(self.run_it().returncode, 0)
+        command = rj(self.hooks)["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        cfg = os.path.join(self.tmp, "cfg")
+        os.makedirs(os.path.join(cfg, "orchestrator"))
+        wj(os.path.join(cfg, "orchestrator", "term_codex.json"),
+           {"run_id": "run_1", "pane_path": self.tmp, "roster": [], "dispatches": []})
+        env = {"CLAUDE_CONFIG_DIR": cfg, "ORCA_TERMINAL_HANDLE": "term_codex"}
+        out = subprocess.run(["bash", "-c", command], input='{"source": "compact"}', text=True,
+                             capture_output=True, env={**os.environ, **env})
+        self.assertIn("ORCHESTRATOR ROLE ACTIVE", out.stdout)
+
+    def test_a_foreign_folder_and_a_broken_hooks_file_are_left_alone(self):
+        os.makedirs(self.dest)
+        wr(os.path.join(self.dest, "mine.txt"), "x")
+        for args in ((), ("--uninstall",)):
+            self.assertEqual(self.run_it(*args).returncode, 3)
+        self.assertTrue(os.path.isfile(os.path.join(self.dest, "mine.txt")))
+        shutil.rmtree(self.dest)
+        wr(self.hooks, "{not json")
+        self.assertEqual(self.run_it().returncode, 4)
+        self.assertEqual(rd(self.hooks), "{not json")
+
+
 if __name__ == "__main__":
     unittest.main()
