@@ -324,12 +324,13 @@ def ledger(state, here, text=None, image=False):
 event = d.get("hook_event_name")
 if event == "UserPromptSubmit":
     prompt = raw = str(d.get("prompt") or "").strip()
-    if prompt and prompt[:1] not in ("/", "<"):
+    COMMAND = ("/", "<", "$") if CODEX else ("/", "<")  # Codex calls a skill with "$"
+    if prompt and prompt[:1] not in COMMAND:
         said(prompt)
     own = "\n".join(l for l in prompt.splitlines() if not l.lstrip().startswith(">")).strip()
     if len(set(words(own))) >= 3:
         prompt = own  # the user's own words, without the lines they quoted
-    if prompt[:1] in ("/", "<") or len(set(words(prompt))) < 3:
+    if prompt[:1] in COMMAND or len(set(words(prompt))) < 3:
         sys.exit(0)
     try:  # the ledger must never cost the planner line or the work-log lookup below
         # the request holds the user's own words (no quoted lines); an image anywhere in the prompt counts

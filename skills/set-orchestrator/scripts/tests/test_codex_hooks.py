@@ -9,7 +9,7 @@ import json
 import os
 import unittest
 
-from test_checklist_gate import SCRIPTS, wr
+from test_checklist_gate import SCRIPTS, rj, wr
 from test_guard_hooks import ASK, GUARD, OPEN, WAIT, GuardBase, StopBase
 
 RESUME = os.path.join(SCRIPTS, "orchestrator-resume-hook.sh")
@@ -77,6 +77,26 @@ class TestCodexStop(StopBase):
         read = self.session_file({"type": "custom_tool_call", "name": "exec", "input": "python3 worklog.py search export"})
         self.assertEqual(self.stop(asked, tasks=None, transcript_path=read), "")
         self.blocked(self.stop(asked, tasks=None, transcript_path=self.session_file()))
+
+
+class TestCodexPrompt(StopBase):
+    def prompt(self, text):
+        return self.run_hook(ASK, {"hook_event_name": "UserPromptSubmit", "prompt": text})
+
+    def said(self):
+        path = os.path.join(self.state_dir, "user-said", "term_self.jsonl")
+        if not os.path.exists(path):
+            return ""
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
+    def test_a_skill_command_is_not_a_request(self):
+        self.env["ORCH_HOST"] = "codex"
+        self.assertEqual(self.prompt("$set-orchestrator status of the run"), "")
+        self.assertEqual((rj(self.state)["requests"], self.said()), ([], ""))
+        self.prompt("Add an export button to the invoice list screen")
+        self.assertEqual(len(rj(self.state)["requests"]), 1)
+        self.assertIn("export button", self.said())
 
 
 class TestCodexReminder(StopBase):
